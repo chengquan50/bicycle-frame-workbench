@@ -1,0 +1,34 @@
+"""Load the local geometry driver before restoring its saved FreeCAD document."""
+import os
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtWidgets
+
+proxy_types = ()
+try:
+    from freecad_parametric import FrameDriver
+    proxy_types += (FrameDriver,)
+except ModuleNotFoundError as error:
+    if error.name != "freecad_parametric":
+        raise
+try:
+    from frame_new_kernel import DrawingDriver
+    proxy_types += (DrawingDriver,)
+except ModuleNotFoundError as error:
+    if error.name != "frame_new_kernel":
+        raise
+
+path = os.environ.pop("FRAME_WORKBENCH_DOCUMENT", "")
+if not path:
+    path, _ = QtWidgets.QFileDialog.getOpenFileName(
+        Gui.getMainWindow(), "选择参数化车架", "", "FreeCAD (*.FCStd)"
+    )
+if path:
+    document = App.openDocument(path)
+    driver = next((obj for obj in document.Objects if isinstance(getattr(obj,"Proxy",None),proxy_types)),None)
+    if driver is None:
+        QtWidgets.QMessageBox.warning(Gui.getMainWindow(), "车架参数",
+                                      "此文件缺少可重算的车架参数定义。")
+    else:
+        Gui.activeDocument().activeView().viewAxonometric()
+        Gui.activeDocument().activeView().fitAll()
