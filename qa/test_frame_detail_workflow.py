@@ -68,7 +68,8 @@ class DetailWorkflow(unittest.TestCase):
             folder=Path(name)
             source=folder/"student.dxf"
             source.write_text("classroom fixture","ascii")
-            app=Mock(active="sheet",pid="project",request=None,config={},key="")
+            app=Mock(active="sheet",pid="project",request=None,config={},engine="deepseek",session_keys={})
+            app.pending_images.return_value=[]
             app.models={}
             app.state={"name":"Classroom","chats":{"sheet":[]}}
             app.unknown={"sheet":{"path":str(source)}}

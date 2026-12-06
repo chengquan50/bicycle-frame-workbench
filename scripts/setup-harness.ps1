@@ -31,7 +31,13 @@ function Confirm-Harness {
     if ($LASTEXITCODE -ne 0 -or ($reportedVersion -join ' ') -notmatch [regex]::Escape($dshVersion)) {
         throw 'Could not run the expected DSH CLI version.'
     }
-    Write-Host "OK: Node $nodeVersion, official DeepSeek Harness $dshVersion."
+    $kimiCli = Join-Path $harness 'node_modules\@moonshot-ai\kimi-code\dist\main.mjs'
+    $kimiVersion = $manifest.dependencies.'@moonshot-ai/kimi-code'
+    $reportedKimi = & $nodeExe $kimiCli --version
+    if ($LASTEXITCODE -ne 0 -or ($reportedKimi -join ' ') -notmatch [regex]::Escape($kimiVersion)) {
+        throw 'Could not run the expected Kimi Code CLI version.'
+    }
+    Write-Host "OK: Node $nodeVersion, DeepSeek Harness $dshVersion, Kimi Code $kimiVersion."
 }
 
 if ($CheckOnly) { Confirm-Harness; return }

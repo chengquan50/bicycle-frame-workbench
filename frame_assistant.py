@@ -22,8 +22,8 @@ TOOL_LABELS = {"inspect_drawing": "读取图纸尺寸和图元", "get_frame_reci
                "build_frame": "构建参数化实体", "verify_frame": "重新打开 STEP 实测尺寸"}
 
 
-def _temp_root(path):
-    """Give Windows cleanup access to deep files in DSH's encoded session directory."""
+def extended_path(path):
+    """Give Windows file APIs access to nested conversation and evidence paths."""
     absolute = str(Path(path).resolve())
     if os.name != "nt" or absolute.startswith("\\\\?\\"):
         return absolute
@@ -35,13 +35,13 @@ def _temp_root(path):
 def connection_status(settings, key=""):
     try:
         provider = load_provider(settings, key)
-        engine = runtime_status(provider.reference_dir)
+        engine = runtime_status(provider.reference_dir, provider.engine)
         if not engine["available"]:
-            raise ValueError(engine["detail"])
-        return {"ready": True, "label": f"Harness · {provider.model} · 本机配置就绪",
-                "detail": f'{engine["detail"]} ｜ {provider.credential_source} ｜ {provider.messages_url}。在线状态以实际回复为准。'}
+            raise ValueError("请运行项目安装脚本，补全当前线路的运行组件。")
+        return {"ready": True, "label": "本机配置就绪",
+                "detail": "运行组件和访问密钥已就绪。可测试在线连接。"}
     except (OSError, ValueError) as exc:
-        return {"ready": False, "label": "Harness · 待配置", "detail": str(exc)}
+        return {"ready": False, "label": "待配置", "detail": str(exc)}
 
 
 class _JobLimits(ctypes.Structure):
@@ -84,17 +84,20 @@ def _diagnostic(message, key):
     clean = message.replace(key, "[已隐藏]") if key else message
     low = clean.lower()
     if re.search(r'\b(401|403)\b', low):
-        return "DeepSeek 拒绝了这次认证，请检查当前 API 密钥及其权限。"
-    if re.search(r'\b402\b', low) or "insufficient balance" in low:
-        return "DeepSeek 返回余额或配额不足，请检查账户额度。"
+        return "在线服务拒绝了这次认证，请检查当前 API 密钥及其权限。"
+    if re.search(r'\b402\b', low) or any(s in low for s in ("insufficient balance", "insufficient_balance", "余额不足")):
+        return "在线服务返回余额或配额不足，请检查账户额度。"
     if re.search(r'\b429\b', low):
-        return "DeepSeek 限流，请稍后重试。"
+        return "在线服务限流，请稍后重试。"
     if re.search(r'\b404\b', low) or "model not found" in low:
-        return "DeepSeek 未找到请求的模型或 API 路径，请核对参考项目的模型设置。"
+        return "在线服务未找到请求的模型或 API 路径，请核对参考项目的模型设置。"
+    if ("image" in low or "attachment" in low) and any(s in low for s in
+            ("too large", "too many", "limit", "exceed", "unsupported", "invalid image", "decode")):
+        return "在线服务无法接收这组图片。请减少图片数量、缩小尺寸或重新导出 PNG/JPEG 后发送。"
     if re.search(r'\b(400|422)\b', low):
-        return "DeepSeek 拒绝了请求格式，请核对模型名称及其工具调用支持。"
+        return "在线服务拒绝了请求格式，请核对模型名称及其工具调用支持。"
     if re.search(r'\b(500|502|503|504)\b', low):
-        return "DeepSeek 服务端暂时未能完成请求，请稍后重试。"
+        return "在线服务暂时未能完成请求，请稍后重试。"
     missing_module = re.search(r"""\bmodulenotfounderror:\s*no module named ['"]([a-z_][a-z0-9_.]{0,100})['"]""", low)
     if missing_module and ("frame_mcp.py" in low or ("mcp" in low and "connection closed" in low)):
         return f"本机车架工具加载失败，缺少 Python 模块 {missing_module[1]}。请核对工作台文件和 FreeCAD 环境。"
@@ -102,14 +105,16 @@ def _diagnostic(message, key):
                                      "eacces", "econnrefused", "failed to fetch", "fetch failed",
                                      "network error", "socket hang up", "connection error",
                                      "messages transport failed", "could not reach https://api.deepseek.com")):
-        return "无法连接 DeepSeek 服务。请检查本机网络、DNS 或代理设置。"
+        return "无法连接在线服务。请检查本机网络、DNS 或代理设置。"
+    if "invalid request:" in low or "invalid_request" in low:
+        return "在线服务拒绝了请求格式，请检查附件和工具配置。"
     if "timeout" in low or "timed out" in low:
-        return "DeepSeek 或本机工具响应超时。"
+        return "在线服务或本机工具响应超时。"
     if "session" in low and ("does not exist" in low or "recorded in" in low):
-        return "原 Harness 会话已移动或缺失，请新建建模会话。"
+        return "原在线会话已移动或缺失，请新建建模会话。"
     if "工具目录" in clean or "mcp" in low:
         return "车架工具加载或执行失败，请检查工作台文件和 FreeCAD 环境。"
-    return "本次 Harness 请求失败。"  # Never persist raw native stderr or credentials.
+    return "本次在线请求失败。"  # Never persist raw native stderr or credentials.
 
 
 MODEL_SILENCE_FLOOR = 240
@@ -167,7 +172,7 @@ def _stream_events(process, stop, post, key, timeout, receipt, trace=None):
             phase=("cad" if any(n in ("build_frame","verify_frame") for n in active_calls.values())
                    else "drawing_tool" if active_calls else "provider")
             progress("idle_timeout",stage=phase,idle_s=round(now-last_event,1))
-            stage={"cad":"本机 CAD","drawing_tool":"本机图纸工具","provider":"DeepSeek 模型流"}[phase]
+            stage={"cad":"本机 CAD","drawing_tool":"本机图纸工具","provider":"在线回复"}[phase]
             raise RuntimeError(f"等待{stage}超时，连续 {limit:g} 秒未收到进度。")
     def report_build():
         changed=[]
@@ -224,9 +229,9 @@ def _stream_events(process, stop, post, key, timeout, receipt, trace=None):
                 if phase in ("provider_start","provider_chunk") and last_event-last_display>=12:
                     last_display=last_event
                     step_label=f"第 {step_number} 轮" if step_number else "当前轮次"
-                    post("progress",f"DeepSeek 正在判读 · {step_label} · {int(last_event-step_started)} 秒")
+                    post("progress",f"助手正在判读 · {step_label} · {int(last_event-step_started)} 秒")
                 elif phase=="retry_wait":
-                    post("progress","DeepSeek 服务等待重试…")
+                    post("progress","在线服务等待重试…")
                 continue
             if tag not in ("session","status","tool_call","tool_result","thinking","text","error","final"):
                 check_idle(time.monotonic())
@@ -242,7 +247,7 @@ def _stream_events(process, stop, post, key, timeout, receipt, trace=None):
                 active_calls[event.get("callId")]=name
                 progress("tool_call",tool=name if name in TOOL_LABELS else "other",
                          projection_truncated=bool(event.get("truncated")))
-                post("activity", "车架工具 · " + TOOL_LABELS.get(name, name))
+                post("activity", "车架工具 · " + TOOL_LABELS.get(name, "处理图纸"))
             elif tag == "tool_result":
                 name=active_calls.pop(event.get("callId"),None)
                 progress("tool_result",tool=name if name in TOOL_LABELS else "other",
@@ -266,12 +271,12 @@ def _stream_events(process, stop, post, key, timeout, receipt, trace=None):
         while process.poll() is None:
             check_cancel()
             if time.monotonic()>=until:
-                raise RuntimeError("官方 Harness 已关闭输出流，但未正常退出。")
+                raise RuntimeError("助手进程已关闭输出流，但未正常退出。")
             stop.wait(POLL_SECONDS)
         errors.join(.3)
         progress("process_exit",exit_code=process.returncode)
         if malformed:
-            raise MalformedToolReply("DeepSeek 发出的工具参数不是有效 JSON，本轮未完成。")
+            raise MalformedToolReply("在线服务发出的工具参数不是有效 JSON，本轮未完成。")
         if process.returncode or problem or not answer.strip():
             raise RuntimeError(_diagnostic(problem + "\n" + tail.decode("utf-8", "replace"), key))
         return answer.replace(key, "[已隐藏]") if key else answer
@@ -284,10 +289,12 @@ def _harness_attempt(prompt, directory, binding, provider, post, stop, context, 
         raise RuntimeError("本次请求已停止。")
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=_temp_root(directory), prefix="turn-") as temp:
+    with tempfile.TemporaryDirectory(dir=extended_path(directory), prefix="turn-") as temp:
         context_file = directory / Path(temp).name / "drawing.json"
-        context_file.write_text(json.dumps(context, ensure_ascii=False, default=os.fspath), encoding="utf-8")
-        command, env = build_launch(provider, directory, binding, context_file)
+        drawing = dict(context)
+        images = drawing.pop("images", ())
+        context_file.write_text(json.dumps(drawing, ensure_ascii=False, default=os.fspath), encoding="utf-8")
+        command, env = build_launch(provider, directory, binding, context_file, images)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         started=time.monotonic()
         def trace(phase, fields):
@@ -435,7 +442,7 @@ def harness_turn(prompt, directory, binding, settings, key, post, stop, *, conte
         nonlocal binding
         if kind=="bind":
             if binding and value!=binding:
-                raise RuntimeError("官方 Harness 未恢复指定会话，已停止本次请求。")
+                raise RuntimeError("助手进程未恢复指定会话，已停止本次请求。")
             binding=value
         elif kind in ("workflow","built","verified"):
             remember_receipt(received,kind,value)
@@ -447,6 +454,7 @@ def harness_turn(prompt, directory, binding, settings, key, post, stop, *, conte
     while True:
         try:
             answer=_harness_attempt(prompt,directory,binding,provider,observe,stop,context,malformed_resume)
+            context = {k: v for k, v in context.items() if k != "images"}
             if (len(detail_requests)<3 and binding and context.get("detail_workflow")=="build_and_audit"
                     and agent_led_context(context) and not stop.is_set()):
                 next_request=_detail_followup(answer,received)
@@ -458,6 +466,7 @@ def harness_turn(prompt, directory, binding, settings, key, post, stop, *, conte
                     continue
             return answer
         except MalformedToolReply:
+            context = {k: v for k, v in context.items() if k != "images"}
             if stop.is_set():
                 raise RuntimeError("本次请求已停止。") from None
             if repairs>=2 or not binding or not agent_led_context(context):
@@ -480,9 +489,9 @@ def test_connection(settings, key, stop):
     """Make a real, drawing-free provider request via the same official Harness."""
     parent = Path(__file__).resolve().parent / "workbench_state" / "connection_checks"
     parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=_temp_root(parent), prefix="test-") as temporary:
+    with tempfile.TemporaryDirectory(dir=extended_path(parent), prefix="test-") as temporary:
         folder = parent / Path(temporary).name
         context = {"model_id": None, "source": None, "output_dir": str(folder / "model")}
         harness_turn("这是联网检查，请仅回复 OK，无需调用工具。", folder, None, settings,
                      key, lambda *_: None, stop, context=context)
-    return "在线连接成功，DeepSeek 已通过官方 Harness 返回模型回复。"
+    return "在线连接成功，已收到助手回复。"

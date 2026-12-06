@@ -9,7 +9,7 @@ from live_geometry import MorphPreview, controls_for
 
 PAPER, INK, MUTED, ERROR = "#ffffff", "#193044", "#51677a", "#a33126"
 FONT = "Microsoft YaHei UI"
-EMPTY_DRAWING = "请先选择图纸；新图请在项目助手点击“让 DeepSeek 读图建模”。"
+EMPTY_DRAWING = "请先选择图纸；新图请在项目助手点击“在线读图建模”。"
 
 
 def number(value):

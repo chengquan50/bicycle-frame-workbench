@@ -34,7 +34,7 @@ frame_stay_end_sections.py frame_stay_end_audit.py
 frame_drawing_apprentice.py frame_plan_extensions.py frame_drawn_tube_sections.py frame_drawn_tube_sections_cad.py
 frame_drawing_turns.py frame_drawing_turns_cad.py frame_drawing_drills.py frame_drawing_drills_cad.py
 frame_forming_readback.py
-frame_drawing_guide.py frame_dsh_catalog.mjs frame_dsh_runtime.py
+frame_drawing_guide.py frame_dsh_catalog.mjs frame_dsh_runtime.py frame_kimi_runtime.py frame_chat_media.py
 frame_fittings_cad.py frame_infer_fittings.py frame_infer_sections.py
 frame_infer_side.py frame_mcp.py frame_new_kernel.py frame_new_tools.py
 frame_provider.py frame_sheet_preview.py frame_tool_schema.py frame_units.py
@@ -57,7 +57,7 @@ qa/test_scoped_dropout_profile.py qa/test_frame_detail_profiles.py
 qa/test_frame_section_axes.py
 qa/test_frame_projection_compare.py qa/test_frame_projection_edges.py qa/test_frame_projection_holes.py
 qa/test_frame_projection_view.py qa/test_frame_projection_aux.py
-qa/test_frame_units.py
+qa/test_frame_units.py qa/test_assistant_routes.py
 qa/test_frame_eye_links.py qa/test_frame_eye_mounts.py qa/test_frame_pivot_carriers.py qa/test_frame_paired_guides.py
 example/*.dwg models/*/*.json models/*/*.png
 """.split()

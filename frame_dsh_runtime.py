@@ -78,34 +78,35 @@ _PERSONA = (
 )
 
 
-def _runtime_files(reference_dir):
+def _runtime_files(reference_dir, engine="deepseek"):
     harness = Path(reference_dir) / "harness"
     node = harness / "runtime" / "node" / "node.exe"
-    package = harness / "node_modules" / "@deepseek-ai" / "dsh"
-    cli = package / "lib" / "bin.js"
+    name, entry = ("@moonshot-ai/kimi-code", "dist/main.mjs") if engine == "kimi" else ("@deepseek-ai/dsh", "lib/bin.js")
+    package = harness / "node_modules" / name
+    cli = package / entry
     try:
         identity = json.loads((package / "package.json").read_text(encoding="utf-8"))
         version = identity["version"]
     except (OSError, ValueError, KeyError) as exc:
         raise FileNotFoundError("尚未安装 DeepSeek Harness。请运行项目中的 scripts/setup-harness.ps1，或在连接设置选择已安装运行时的项目目录。") from exc
-    if identity.get("name") != "@deepseek-ai/dsh":
+    if identity.get("name") != name:
         raise ValueError("参考目录中的包不是官方 @deepseek-ai/dsh 运行时。")
     if not node.is_file() or not cli.is_file():
         raise FileNotFoundError("参考目录缺少 Harness 的 Node 或 CLI 程序。")
     return node, cli, version
 
 
-def runtime_status(reference_dir):
+def runtime_status(reference_dir, engine="deepseek"):
     try:
-        _, _, version = _runtime_files(reference_dir)
+        _, _, version = _runtime_files(reference_dir, engine)
         return {"available": True, "detail": f"官方 Harness {version}"}
     except (OSError, ValueError) as exc:
         return {"available": False, "detail": str(exc)}
 
 
-def build_launch(provider, directory, binding, context_file):
+def build_launch(provider, directory, binding, context_file, images=()):
     """Prepare per-turn public options. The key exists only in the returned child environment."""
-    node, cli, _ = _runtime_files(provider.reference_dir)
+    node, cli, _ = _runtime_files(provider.reference_dir, provider.engine)
     directory = Path(directory).resolve()
     context_file = Path(context_file).resolve(strict=True)
     directory.mkdir(parents=True, exist_ok=True)
@@ -119,7 +120,7 @@ def build_launch(provider, directory, binding, context_file):
         "transport": "stdio", "serverName": "frame", "command": str(python),
         "args": [str(ROOT / "frame_mcp.py"), str(context_file)], "cwd": str(directory),
         "env": {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
-                "DEEPSEEK_API_KEY": "", "DEEPSEEK_BASE_URL": ""},
+                "DEEPSEEK_API_KEY": "", "DEEPSEEK_BASE_URL": "", "MOONSHOT_API_KEY": ""},
         "startupTimeoutMs": 25000, "toolCallTimeoutMs": 600000,
         "closeTimeoutMs": 5000, "expandTemplates": False,
         "failOnStartupError": True, "reconnect": {"enabled": False},
@@ -131,6 +132,13 @@ def build_launch(provider, directory, binding, context_file):
         workflow = (ROOT / "harness" / "drawing-workflow.md").read_text(encoding="utf-8")
         persona = workflow + "\n" + persona
     catalog = AGENT_TOOLS if agent_led else CAD_TOOLS
+    persona += "\n对外自称项目助手。涉及身份或版本的问题，只介绍自己作为项目助手的用途。省略厂商、模型名称、运行时和服务地址。用户上传图片时直接观察像素，区分图像判断与 CAD 实测；单纯的看图提问不触发建模。"
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(
+        ("DSH_", "DEEPSEEK_", "MOONSHOT_", "KIMI_")) and k.upper() != "NODE_OPTIONS"}
+    if provider.engine == "kimi":
+        from frame_kimi_runtime import prepare_launch
+        return prepare_launch(node, cli, python, directory, context_file, provider, binding,
+                              images, persona, mcp, env)
     rows = [{"id": name, "disabled": True} for name in _DISABLED]
     rows.extend([
         {"id": "agent-default-model", "config": {"provider": "deepseek-official", "model": provider.model}},
@@ -139,15 +147,13 @@ def build_launch(provider, directory, binding, context_file):
         {"insert": [
             {"id": "frame-cad-mcp", "name": "@deepseek-ai/dsh-mcp-client", "config": mcp},
             {"id": "frame-tool-catalog", "name": str(ROOT / "frame_dsh_catalog.mjs"),
-             "config": {"expected": ["mcp__frame__" + name for name in catalog]}},
+             "config": {"expected": ["mcp__frame__" + name for name in catalog], "images": list(images)}},
         ]},
     ])
     # The tool binding and overlay live beside each turn's disposable context.
     # Only the official session history persists in this workbench conversation.
     patch = context_file.parent / "frame-harness.patch.yml"
     patch.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
-    env = {k: v for k, v in os.environ.items()
-           if not k.upper().startswith(("DSH_", "DEEPSEEK_")) and k.upper() != "NODE_OPTIONS"}
     env.update(DSH_HOME=str(directory / "dsh-frame"), DSH_TELEMETRY_DISABLED="1",
                DEEPSEEK_API_KEY=provider.api_key, DEEPSEEK_BASE_URL=provider.messages_url,
                NO_COLOR="1")

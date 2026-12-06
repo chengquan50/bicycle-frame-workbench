@@ -11,6 +11,7 @@ import time
 import uuid
 
 from build import model_lock
+from frame_assistant import extended_path
 from frame_agent_evidence import SURVEY_SCHEMA, sketch_evidence
 from frame_agent_plan import agent_tool_arguments_schema, resolve_model_plan
 from frame_confirmed_dimensions import bound_dimensions
@@ -416,7 +417,7 @@ class FrameAgentTools(NewDrawingTools):
         if self._restored:
             return
         self._restored=True
-        ledger=self.output/"agent_reads"/self.sha
+        ledger=Path(extended_path(self.output/"agent_reads"/self.sha))
         if ledger.is_dir():
             for file in sorted(ledger.glob("*.json")):
                 row=_read(file)
@@ -434,7 +435,7 @@ class FrameAgentTools(NewDrawingTools):
             row["method_evidence_versions"]={o["candidate_id"]:o["evidence_version"]
                     for o in data.get("candidates",[]) if "evidence_version" in o}
         self.queries.append(row)
-        directory=self.output/"agent_reads"/self.sha
+        directory=Path(extended_path(self.output/"agent_reads"/self.sha))
         directory.mkdir(parents=True,exist_ok=True)
         event=directory/f"{time.time_ns()}-{uuid.uuid4().hex}.json"
         temporary=event.with_suffix(".tmp")

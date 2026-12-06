@@ -6,6 +6,7 @@
     "node": ">=24.9.0"
   },
   "dependencies": {
-    "@deepseek-ai/dsh": "0.2.2-rc.3"
+    "@deepseek-ai/dsh": "0.2.2-rc.3",
+    "@moonshot-ai/kimi-code": "2.9.0"
   }
 }

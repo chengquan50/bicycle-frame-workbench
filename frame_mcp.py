@@ -1,5 +1,6 @@
 """Project-bound bicycle CAD tools over MCP stdio. Stdout is only JSON-RPC."""
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -118,6 +119,15 @@ def _model_text(name, result):
     return _dump(bounded)
 
 
+def advertised_schema(function):
+    schema = function["parameters"]
+    if os.environ.get("FRAME_MCP_SCHEMA") == "kimi" and function["name"] == "submit_frame_plan":
+        # Kimi Code rewrites the root anyOf into a type-less allOf which its
+        # provider rejects. The tool still checks the actual submission modes.
+        return {key: value for key, value in schema.items() if key != "anyOf"}
+    return schema
+
+
 def reply(method, params, tools, context_file):
     if method == "initialize":
         requested = params.get("protocolVersion")
@@ -131,7 +141,7 @@ def reply(method, params, tools, context_file):
     if method == "tools/list":
         return {"tools": [
             {"name": item["function"]["name"], "description": item["function"]["description"],
-             "inputSchema": item["function"]["parameters"]}
+             "inputSchema": advertised_schema(item["function"])}
             for item in tools.definitions
         ]}
     if method != "tools/call":

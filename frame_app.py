@@ -17,7 +17,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageGrab, ImageTk
+from frame_chat_media import image_payload, public_text, save_image
 from build import recover_pending
 from frame_assistant import connection_status, harness_turn, remember_receipt, test_connection
 from frame_projection_view import OVERLAY_FILENAME, SHEET_TITLE, bound_projection, projection_caption
@@ -80,7 +81,7 @@ def digest(path):
 
 def drawing_workflow_for_chat(chat,standard=False):
     """The modeling button's workflow follows its chat through follow-ups and desktop restarts."""
-    if chat.get("drawing_mode")!="new_drawing" or chat.get("drawing_agent")!="deepseek":
+    if chat.get("drawing_mode")!="new_drawing" or chat.get("drawing_agent") not in ("deepseek","kimi"):
         return None
     if standard or chat.get("detail_workflow")=="build_and_audit":
         return "build_and_audit"
@@ -99,7 +100,7 @@ def windows_boot_time():
 
 
 def interrupted_plan(chat,folder,source_hash,boot_time):
-    if (not boot_time or not source_hash or not chat or chat.get("drawing_agent")!="deepseek"
+    if (not boot_time or not source_hash or not chat or chat.get("drawing_agent") not in ("deepseek","kimi")
             or not chat.get("frame_harness_session") or not chat.get("messages")
             or chat["messages"][-1].get("role") not in ("tool","user")):
         return None
@@ -243,7 +244,8 @@ class Workbench:
         self.request_status = ""
         self.jobs = set()
         self.unknown = {}
-        self.key = ""
+        self.session_keys = {}
+        self.image_drafts = {}
         self.edit = None
         self.closed = False
         self.window.title("车架工程工作台  ·  二维图纸与参数化建模")
@@ -337,8 +339,14 @@ class Workbench:
         row = tk.Frame(panel,bg=PAPER); row.pack(fill="x",padx=12,pady=(12,8))
         label(row,"项目助手",13,True).pack(side="left")
         button(row,"连接设置",self.settings).pack(side="right")
-        self.conn = label(panel,"",9,color=BLUE,bg="#edf4fb",padx=10,pady=6)
-        self.conn.pack(fill="x",padx=10)
+        connection_bar = tk.Frame(panel,bg="#edf4fb")
+        connection_bar.pack(fill="x",padx=8)
+        self.route = ttk.Combobox(connection_bar, state="readonly", width=7, values=("线路 A", "线路 B"))
+        self.route.pack(side="left",padx=(2,3),pady=2)
+        self.route.current(int(self.engine == "kimi"))
+        self.route.bind("<<ComboboxSelected>>", self.switch_route)
+        self.conn = label(connection_bar,"",9,color=BLUE,bg="#edf4fb",pady=4)
+        self.conn.pack(side="left",fill="x",expand=True)
         self.chat_text = scroll_text(panel)
         self.chat_text.tag_configure("who",foreground=BLUE,font=(FONT,9,"bold"),spacing1=8)
         self.chat_text.tag_configure("fail",foreground="#9e4a32")
@@ -356,8 +364,11 @@ class Workbench:
                              wrap="word",padx=8,pady=7)
         self.input.pack(fill="x")
         self.input.bind("<Control-Return>",self.keyboard_send)
+        self.input.bind("<<Paste>>",self.paste_image)
+        self.attachment_list = tk.Frame(panel,bg=PAPER)
+        self.attachment_list.pack(fill="x",padx=10)
         row=tk.Frame(panel,bg=PAPER); row.pack(fill="x",padx=10,pady=(0,12))
-        label(row,"Ctrl + Enter",8,color=DIM).pack(side="left")
+        button(row,"添加图片",self.pick_images).pack(side="left")
         self.send_btn=button(row,"发送",self.send,True); self.send_btn.pack(side="right")
         self.stop_btn=button(row,"停止",self.stop); self.stop_btn.pack(side="right",padx=6)
         self.stop_btn.state(["disabled"])
@@ -369,7 +380,7 @@ class Workbench:
         self.subhead = label(panel,"",9,color=DIM)
         self.subhead.pack(fill="x",padx=16,pady=(0,9))
         bar=tk.Frame(panel,bg=PAPER); bar.pack(fill="x",padx=12,pady=(0,8))
-        self.deepseek_build_btn=button(bar,"让 DeepSeek 读图建模",self.deepseek_new_model,True)
+        self.deepseek_build_btn=button(bar,"在线读图建模",self.deepseek_new_model,True)
         self.build_btn=button(bar,"按参数重建",self.build,True); self.build_btn.pack(side="left")
         self.export_btn=button(bar,"导出 STEP",self.export); self.export_btn.pack(side="left",padx=5)
         self.open_btn=button(bar,"打开源图",self.open_source); self.open_btn.pack(side="left")
@@ -848,7 +859,7 @@ class Workbench:
         if self.request is not None or self.active not in self.unknown:
             return
         chat=self.selected_chat()
-        if not chat or chat.get("drawing_agent")!="deepseek":
+        if not chat or chat.get("drawing_agent") not in ("deepseek","kimi"):
             return
         folder=self.current_result()
         if not folder:
@@ -876,7 +887,7 @@ class Workbench:
     @staticmethod
     def set_text(box, text):
         box.configure(state="normal"); box.delete("1.0","end")
-        box.insert("end",text); box.configure(state="disabled")
+        box.insert("end",public_text(text)); box.configure(state="disabled")
 
     def show_mesh(self,mesh,identity):
         stamp=(str(mesh),mesh.stat().st_mtime_ns) if mesh and mesh.is_file() else (identity,None)
@@ -1066,7 +1077,7 @@ class Workbench:
                         path=archived
                     if mids: obj["models"]=mids
                     if not mids:
-                        obj.update(mode="new_drawing",status="点击「让 DeepSeek 读图建模」开始；「本机从新图建模」用于自动工具对照。")
+                        obj.update(mode="new_drawing",status="点击「在线读图建模」开始；「本机从新图建模」用于自动工具对照。")
                         if path.suffix.lower()==".dxf":
                             obj["dxf"]=str(path)
                         elif not as_new:
@@ -1143,8 +1154,110 @@ class Workbench:
             except (OSError,ValueError,KeyError,TypeError):
                 continue
 
+    @property
+    def engine(self):
+        return self.config.get("engine", "deepseek")
+
+    def select_engine(self, engine):
+        self.config["engine"] = engine
+        self.route.current(int(engine == "kimi"))
+        self.connection_status()
+
+    def switch_route(self, _event=None):
+        if self.request:
+            self.route.current(int(self.engine == "kimi"))
+            return
+        target = ("deepseek", "kimi")[self.route.current()]
+        self.select_engine(target)
+        chat = self.selected_chat()
+        if chat:
+            # Native sessions and their CAD receipts belong to one provider.
+            for index, candidate in reversed(list(enumerate(self.chats()))):
+                engine = self.chat_engine(candidate)
+                if candidate is not chat and engine == target:
+                    self.refresh_chats(index)
+                    break
+            else:
+                if chat.get("messages") or self.pending_images():
+                    self.new_chat()
+        if self.selected_chat() and not self.selected_chat()["messages"]:
+            self.selected_chat()["engine"] = target
+        self.persist()
+
+    def pending_images(self):
+        chat = self.selected_chat()
+        return self.image_drafts.get(chat["id"], []) if chat else []
+
+    def add_images(self, sources):
+        chat = self.selected_chat()
+        if not chat:
+            return
+        draft = self.image_drafts.setdefault(chat["id"], [])
+        try:
+            for source, name in sources:
+                image = save_image(self.home, source, name)
+                if image not in draft:
+                    draft.append(image)
+        except (ValueError, OSError, Image.DecompressionBombError) as exc:
+            messagebox.showerror("添加图片", public_text(exc), parent=self.window)
+        self.refresh_images()
+
+    def pick_images(self):
+        files = filedialog.askopenfilenames(parent=self.window, title="添加图片",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.webp")])
+        self.add_images((path, Path(path).name) for path in files)
+
+    def paste_image(self, _event):
+        try:
+            image = ImageGrab.grabclipboard()
+        except OSError:
+            return
+        if isinstance(image, Image.Image):
+            self.add_images([(image, "剪贴板截图.png")])
+            return "break"
+        if isinstance(image, list):
+            paths = [Path(p) for p in image if Path(p).suffix.lower() in (".jpg",".jpeg",".png",".webp")]
+            if paths:
+                self.add_images((p,p.name) for p in paths)
+                return "break"
+
+    def refresh_images(self):
+        images = self.pending_images()
+        stamp = tuple((img["file"], img["name"]) for img in images)
+        if getattr(self, "attachment_view_key", None) == stamp:
+            return
+        self.attachment_view_key = stamp
+        for child in self.attachment_list.winfo_children():
+            child.destroy()
+        if not images:
+            return
+        names = [f"{i}/{len(images)}  {public_text(img['name'])}" for i,img in enumerate(images,1)]
+        picker = ttk.Combobox(self.attachment_list, state="readonly", values=names, width=12)
+        picker.current(len(images)-1)
+        picker.pack(side="left",fill="x",expand=True)
+        button(self.attachment_list,"预览",lambda:self.preview_image(images[picker.current()])).pack(side="left")
+        button(self.attachment_list,"移除",lambda:self.remove_image(images[picker.current()])).pack(side="left")
+
+    def remove_image(self, image):
+        self.pending_images().remove(image)
+        self.refresh_images()
+
+    def preview_image(self, image):
+        try:
+            with Image.open(image_payload(self.home,image)["path"]) as original:
+                original.thumbnail((840,580))
+                photo = ImageTk.PhotoImage(original)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("查看图片",public_text(exc),parent=self.window)
+            return
+        win = tk.Toplevel(self.window)
+        win.title(public_text(image["name"]))
+        view = tk.Label(win,image=photo)
+        view.image = photo
+        view.pack()
+
     def connection_status(self):
-        status=connection_status(self.config,self.key)
+        status=connection_status(self.config,self.session_keys.get(self.engine,""))
         self.conn.configure(text=status["label"],fg=BLUE if status["ready"] else "#9e4a32",
                             wraplength=350,justify="left")
         return status
@@ -1154,23 +1267,24 @@ class Workbench:
         win.transient(self.window);win.configure(bg=PAPER);win.resizable(False,False)
         body=tk.Frame(win,padx=18,pady=15,bg=PAPER);body.pack()
         reference=tk.StringVar(value=self.config.get("reference_dir") or str(ROOT))
-        secret=tk.StringVar(value=self.key)
-        label(body,"DeepSeek Harness",12,True).pack(anchor="w")
-        label(body,"Harness 所在的项目目录（默认当前工作台）",9,color=DIM).pack(anchor="w",pady=(8,3))
+        selected_engine=self.engine
+        secret=tk.StringVar(value=self.session_keys.get(selected_engine,""))
+        label(body,self.route.get()+" · 连接设置",12,True).pack(anchor="w")
+        label(body,"工作台运行目录",9,color=DIM).pack(anchor="w",pady=(8,3))
         row=tk.Frame(body,bg=PAPER);row.pack(fill="x")
         ttk.Entry(row,textvariable=reference,width=48).pack(side="left",fill="x",expand=True)
         def pick():
-            path=filedialog.askdirectory(parent=win,title="选择 DeepSeek 配置所属的项目目录")
+            path=filedialog.askdirectory(parent=win,title="选择工作台运行目录")
             if path: reference.set(path)
         button(row,"浏览",pick).pack(side="left")
-        label(body,"临时 API Key（可选，仅在本次运行使用）",9,color=DIM).pack(anchor="w",pady=(10,3))
+        label(body,"临时访问密钥（仅用于当前线路）",9,color=DIM).pack(anchor="w",pady=(10,3))
         ttk.Entry(body,textvariable=secret,show="•").pack(fill="x")
         detail=label(body,"",9,color=DIM,wraplength=380,justify="left")
         detail.pack(anchor="w",pady=(10,0))
         def check():
             current=dict(self.config,reference_dir=reference.get().strip())
             status=connection_status(current,secret.get().strip())
-            detail.configure(text=status["detail"],fg=DIM if status["ready"] else "#9e4a32")
+            detail.configure(text=public_text(status["detail"]),fg=DIM if status["ready"] else "#9e4a32")
         probe_stop=threading.Event()
         probe_timer=None
         def close_probe(event):
@@ -1184,7 +1298,7 @@ class Workbench:
             token=secret.get().strip()
             result=queue.Queue()
             online.state(["disabled"])
-            detail.configure(text="正在通过官方 Harness 请求一条测试回复…",fg=DIM)
+            detail.configure(text="正在请求测试回复…",fg=DIM)
             def run():
                 try: result.put((True,test_connection(options,token,probe_stop)))
                 except Exception as exc: result.put((False,str(exc)))
@@ -1195,13 +1309,13 @@ class Workbench:
                 except queue.Empty:
                     probe_timer=win.after(120,poll)
                     return
-                detail.configure(text=info,fg=BLUE if ok else "#9e4a32")
+                detail.configure(text=public_text(info),fg=BLUE if ok else "#9e4a32")
                 online.state(["!disabled"])
             threading.Thread(target=run,daemon=True).start()
             probe_timer=win.after(120,poll)
         def apply():
             self.config["reference_dir"]=reference.get().strip()
-            self.key=secret.get().strip();self.persist();self.connection_status();win.destroy()
+            self.session_keys[selected_engine]=secret.get().strip();self.persist();self.connection_status();win.destroy()
         row=tk.Frame(body,bg=PAPER);row.pack(fill="x",pady=(12,0))
         button(row,"检查本机配置",check).pack(side="left")
         online=button(row,"测试在线连接",probe)
@@ -1211,25 +1325,28 @@ class Workbench:
         win.grab_set()
 
     def chats(self):
-        return self.state["chats"].setdefault(self.active,[]) if self.active else []
+        return self.state["chats"].setdefault(self.active or "@assistant",[])
 
-    @staticmethod
-    def blank_chat():
-        return {"id":uuid.uuid4().hex,"title":"建模会话","messages":[]}
+    def chat_engine(self, chat):
+        if chat.get("drawing_agent") == "local":
+            return None
+        return chat.get("engine") or chat.get("drawing_agent") or ("deepseek" if chat["messages"] else self.engine)
+
+    def blank_chat(self):
+        return {"id":uuid.uuid4().hex,"title":"建模会话","messages":[],"engine":self.engine}
 
     def new_chat(self):
-        if not self.active: return
         self.chats().append(self.blank_chat())
         self.refresh_chats(len(self.chats())-1);self.persist()
 
     def refresh_chats(self,index=None):
         chats=self.chats()
-        if not chats and self.active:
+        if not chats:
             chats.append(self.blank_chat())
         self.convos.delete(0,"end")
         for i,chat in enumerate(chats):
-            self.convos.insert("end",f"{i+1}   {chat['title']}")
-        selected=self.state.setdefault("last_chat",{}).get(self.active,0) if index is None else index
+            self.convos.insert("end",f"{i+1}   {public_text(chat['title'])}")
+        selected=self.state.setdefault("last_chat",{}).get(self.active or "@assistant",0) if index is None else index
         if chats:
             selected=min(max(0,selected),len(chats)-1)
             self.convos.selection_set(selected);self.convos.see(selected)
@@ -1237,7 +1354,7 @@ class Workbench:
 
     def selected_chat(self):
         idx=self.convos.curselection()
-        if self.active and idx and idx[0]<len(self.chats()):
+        if idx and idx[0]<len(self.chats()):
             return self.chats()[idx[0]]
         return None
 
@@ -1247,30 +1364,41 @@ class Workbench:
             self.projection_request[-1].set()
         self.chat_text.configure(state="normal");self.chat_text.delete("1.0","end")
         if chat:
-            self.state.setdefault("last_chat",{})[self.active]=self.convos.curselection()[0]
+            self.state.setdefault("last_chat",{})[self.active or "@assistant"]=self.convos.curselection()[0]
         if not chat or not chat["messages"]:
             if self.active in self.models:
                 hint="例如：按当前图纸生成参数化模型并核验 STEP，把图纸尺寸和推定尺寸分别列出。"
             elif self.active:
                 hint="例如：从这张新图识别车架，生成三维实体并核验 STEP。列出图上有依据的尺寸和需要推定的部分。"
             else:
-                hint="选择项目中的一张图纸后可开始建模。"
+                hint="可以添加图片，或粘贴截图后向项目助手提问。"
             self.chat_text.insert("end",hint,"note")
         for msg in chat["messages"] if chat else []:
-            author={"user":"你","assistant":"DeepSeek","error":"请求状态","tool":"车架工具","local":"本机自动工具对照"}.get(msg["role"],"记录")
+            author={"user":"你","assistant":"项目助手","error":"请求状态","tool":"车架工具","local":"本机自动工具对照"}.get(msg["role"],"记录")
             self.chat_text.insert("end",author+"\n","who")
-            self.chat_text.insert("end",msg["content"]+"\n",{"error":"fail","tool":"note"}.get(msg["role"],()))
+            self.chat_text.insert("end",public_text(msg["content"])+"\n",{"error":"fail","tool":"note"}.get(msg["role"],()))
+            for image in msg.get("images", []):
+                tag="photo_"+image["file"]
+                self.chat_text.insert("end","图片 · "+public_text(image["name"])+"\n",tag)
+                self.chat_text.tag_configure(tag,foreground=BLUE,underline=True)
+                self.chat_text.tag_bind(tag,"<Button-1>",lambda _,img=image:self.preview_image(img))
         self.chat_text.configure(state="disabled");self.chat_text.see("end")
-        active_request=chat and self.request and self.request[:3]==(self.pid,self.active,chat["id"])
+        if chat:
+            engine = self.chat_engine(chat)
+            if engine and engine != self.engine:
+                self.select_engine(engine)
+        self.route.configure(state="disabled" if self.request else "readonly")
+        self.refresh_images()
+        active_request=chat and self.request and self.request[:3]==(self.pid,self.active or "@assistant",chat["id"])
         context=("当前车型  ·  "+self.active) if self.active in self.models else (
             "当前图纸  ·  "+Path(self.unknown[self.active]["path"]).name if self.active in self.unknown else "")
         feedback=(chat.get("last_new_error") or chat.get("last_new_notice")) if chat else None
-        self.chat_info.configure(text=self.request_status if active_request else (feedback or context))
+        self.chat_info.configure(text=public_text(self.request_status if active_request else (feedback or context)))
         self.stop_btn.state(["!disabled" if active_request and not self.request[-1].is_set() else "disabled"])
         self.send_btn.state(["!disabled" if chat and not self.request else "disabled"])
         if self.active in self.unknown:
             resume=self.recoverable_plan(chat)
-            self.deepseek_build_btn.configure(text="继续上次建模" if resume else "让 DeepSeek 读图建模")
+            self.deepseek_build_btn.configure(text="继续上次建模" if resume else "在线读图建模")
             if resume and not active_request:
                 self.chat_info.configure(text="重启前已保存当前图纸的方案，可以继续建模并回读 STEP。")
             result=self.current_result() if chat and chat.get("has_model") else None
@@ -1305,10 +1433,10 @@ class Workbench:
 
     @staticmethod
     def result_label(chat):
-        label = {"deepseek":"DeepSeek 自主读图方案","local":"本机自动工具对照"}.get(
+        label = {"deepseek":"在线读图方案","kimi":"在线读图方案","local":"本机自动工具对照"}.get(
             chat.get("drawing_agent"),"历史建模结果（未记录方案来源）")
         quality = chat.get("workflow_summary") or {}
-        if (quality and chat.get("has_model") and chat.get("drawing_agent")=="deepseek"
+        if (quality and chat.get("has_model") and chat.get("drawing_agent") in ("deepseek","kimi")
                 and quality.get("identity")==chat.get("new_verified_identity")==chat.get("new_build_identity")):
             return label + " · " + quality["caption"]
         return label
@@ -1328,7 +1456,7 @@ class Workbench:
         file=folder/"validation.json" if folder else None
         error=(chat.get("last_new_error") or chat.get("last_new_notice")) if chat else None
         if (not folder and not self.request and chat and chat.get("has_model")
-                and chat.get("drawing_agent")=="deepseek"):
+                and chat.get("drawing_agent") in ("deepseek","kimi")):
             error="当前文件缺少一致的构建和核验回执，请在会话中重新核验模型。"
         audit_path=folder/"detail_audit.json" if folder else None
         sidecar=folder/"projection_review.json" if folder else None
@@ -1350,7 +1478,7 @@ class Workbench:
                 plan=report.get("drawing_plan",{})
                 sections=plan.get("sections",{})
                 notes.append("方案来源  ·  "+self.result_label(chat))
-                if chat.get("drawing_agent")=="deepseek":
+                if chat.get("drawing_agent") in ("deepseek","kimi"):
                     decision=plan.get("model_decision",{})
                     audit=read(audit_path,{})
                     identity={"source_sha256":plan.get("source_sha256"),"plan_sha256":decision.get("plan_sha256"),
@@ -1399,7 +1527,7 @@ class Workbench:
                             for topic,reason in review.get("unassessed",{}).items():
                                 decisions.append(f"{topics.get(topic,topic)} · 本次未能判读 · {reason}")
                             if decisions:
-                                notes.append("DeepSeek 对原图候选的取舍\n"+"\n".join(decisions))
+                                notes.append("对原图候选的取舍\n"+"\n".join(decisions))
                             labels={"matched":"符合","missing":"未检出","mismatch":"不符","unresolved":"待核对"}
                             rows=[]
                             for check in audit.get("checks",[]):
@@ -1432,8 +1560,8 @@ class Workbench:
             except (OSError,ValueError,KeyError) as exc:
                 notes.append("读取本会话的建模依据失败："+str(exc))
         elif error: notes.append(error)
-        else: notes.append("点击「让 DeepSeek 读图建模」或在会话中输入请求。「本机从新图建模」会单独生成自动工具对照。")
-        self.set_text(self.notes_box,"\n\n".join(str(x) for x in notes if x))
+        else: notes.append("点击「在线读图建模」或在会话中输入请求。「本机从新图建模」会单独生成自动工具对照。")
+        self.set_text(self.notes_box,public_text("\n\n".join(str(x) for x in notes if x)))
 
     def keyboard_send(self,_):
         self.send()
@@ -1449,11 +1577,11 @@ class Workbench:
         if not chat or not chat.get("has_model"):
             return None
         if (self.active in self.unknown and self.request
-                and self.request is not self.projection_request and self.request[:3]==(self.pid,self.active,chat["id"])):
+                and self.request is not self.projection_request and self.request[:3]==(self.pid,self.active or "@assistant",chat["id"])):
             return None
         path=self.chat_output(self.pid,chat["id"])
         if not self.result_ready(path): return None
-        if chat.get("drawing_agent")=="deepseek":
+        if chat.get("drawing_agent") in ("deepseek","kimi"):
             expected=chat.get("new_verified_identity")
             if not expected or expected!=chat.get("new_build_identity"): return None
             try:
@@ -1558,7 +1686,7 @@ class Workbench:
                           or not decision["topology_reasoning"].strip()
                           or not isinstance(decision.get("unknowns"),list)
                           or not all(isinstance(s,str) for s in decision["unknowns"])):
-            raise ValueError("当前模型缺少 DeepSeek 提交的连接判断与待确认项。")
+            raise ValueError("当前模型缺少 助手提交的连接判断与待确认项。")
         if not local:
             identity=Workbench.online_file_identity(report,folder,source_hash)
             if (result.get("provenance")!="model_submitted" or result.get("source_sha256")!=identity["source_sha256"]
@@ -1570,16 +1698,20 @@ class Workbench:
     def send(self,local=False,standard=False):
         chat=self.selected_chat()
         resume=self.recoverable_plan(chat) if standard and not local else None
+        images=list(self.pending_images()) if not local else []
         user=("使用本机自动工具生成对照模型并核验 STEP。" if local else
               "继续上次中断的建模。打开这张原图在本会话保存的当前方案，复查图元、未决候选和上次实测，按图修订，生成可编辑模型并重新打开最终 STEP 核验。" if resume else
               NEW_DRAWING_PROMPT if standard else self.input.get("1.0","end-1c").strip())
+        if not user and images: user="请分析随消息附上的图片。"
         if not user or not chat or self.request is not None: return
         if not self.finish_edit(True): return
-        mid=self.active;pid=self.pid
+        mid=self.active or "@assistant";pid=self.pid
         known=mid in self.models
+        fresh=mid in self.unknown
+        draft_id=chat["id"]
         if local and known: return
-        if not known:
-            agent="local" if local else "deepseek"
+        if fresh:
+            agent="local" if local else self.engine
             used=chat["messages"] or chat.get("frame_harness_session") or chat.get("has_model")
             if used and (chat.get("drawing_agent")!=agent or (standard and not resume)):
                 self.new_chat()
@@ -1589,26 +1721,31 @@ class Workbench:
             if workflow:
                 chat["detail_workflow"]=workflow
         if not local:
+            chat["engine"]=self.engine
             status=self.connection_status()
             if not status["ready"]:
-                if known:
+                if not fresh:
                     self.settings();return
-                reason="DeepSeek 在线请求失败。"+(status.get("detail") or status.get("label") or "请检查连接设置。")
+                reason="在线请求失败。"+(status.get("detail") or status.get("label") or "请检查连接设置。")
                 chat["messages"].extend([{"role":"user","content":user},{"role":"error","content":reason}])
                 chat.setdefault("has_model",False)
                 chat["last_new_error"]=reason
-                if len(chat["messages"])==2: chat["title"]="DeepSeek · "+user[:15]
+                if len(chat["messages"])==2: chat["title"]="在线 · "+user[:15]
                 self.refresh_chats(self.convos.curselection()[0]);self.persist()
                 return
         token=chat["id"];stop=threading.Event()
-        sources=self.assets.get(mid,[]) if known else [Path(self.unknown[mid]["path"])]
+        sources=self.assets.get(mid,[]) if known else [Path(self.unknown[mid]["path"])] if fresh else []
         source=next((p for p in sources if p.is_file()),None)
-        if source is None:
+        if source is None and (fresh or known):
             messagebox.showinfo("当前图纸","未找到源图纸，请重新导入对应的 DWG 或 DXF。",parent=self.window)
             return
         result_dir=self.chat_output(pid,token)
         if not self.result_ready(result_dir): return
-        context={"source":str(source),"model_id":mid if known else None,"output_dir":str(result_dir)}
+        context={"source":str(source) if source else None,"model_id":mid if known else None,"output_dir":str(result_dir)}
+        if images:
+            try: context["images"]=[image_payload(self.home,img) for img in images]
+            except ValueError as exc:
+                messagebox.showerror("图片",str(exc),parent=self.window);return
         editor_params={}
         if known:
             baseline=self.output(mid,pid)
@@ -1624,12 +1761,12 @@ class Workbench:
                     if chat["editor_params"].get(name)==value and name in previous:
                         params[name]=previous[name]
             context.update(parameters=params,baseline_dir=baseline,decoded=self.decoded_path())
-        else:
+        elif fresh:
             context["mode"]="new_drawing"
             if workflow:
                 context["detail_workflow"]=workflow
-        source_hash=None if known else self.unknown[mid].get("source_sha256")
-        if not known:
+        source_hash=self.unknown[mid].get("source_sha256") if fresh else None
+        if fresh:
             from frame_units import confirmation_from_messages
             actual_sha=digest(source)
             if source_hash and source_hash!=actual_sha:
@@ -1658,7 +1795,8 @@ class Workbench:
         directory=result_dir.parent
         binding=chat.get("frame_harness_session")
         history=[m for m in chat["messages"] if m["role"] in ("assistant","user")]
-        prompt=("当前项目："+self.state["name"]+"\n" if known else "从当前原图独立识别车架。\n")+"选中图纸："+source.name+"\n"
+        prompt=("当前项目："+self.state["name"]+"\n" if known else "从当前原图独立识别车架。\n" if fresh else "项目助手会话。\n")
+        if source: prompt+="选中图纸："+source.name+"\n"
         if history and not binding:
             prompt+="本会话此前的消息\n"+json.dumps(history[-24:],ensure_ascii=False)+"\n"
         if context.get("confirmed_drawing_units"):
@@ -1667,23 +1805,27 @@ class Workbench:
         if context.get("confirmed_dimensions"):
             prompt+="本图用户指定尺寸（mm）："+json.dumps(sizes,ensure_ascii=False)+"。请省略这些字段的图元引用，工具会单列用户来源。\n"
         prompt+="用户请求\n"+user
-        chat["messages"].append({"role":"user","content":user})
+        message={"role":"user","content":user}
+        if images:
+            message["images"]=images
+            self.image_drafts.pop(draft_id,None)
+        chat["messages"].append(message)
         if len(chat["messages"])==1:
-            prefix="" if known else "本机对照 · " if local else "DeepSeek · "
+            prefix="" if known else "本机对照 · " if local else "在线 · "
             chat["title"]=prefix+user[:15]
         chat.pop("last_new_error",None)
         chat.pop("last_new_notice",None)
         index=self.convos.curselection()[0]
         self.request=(pid,mid,token,stop)
-        self.request_status="正在调用本机建模工具…" if local else "正在连接 DeepSeek Harness…"
+        self.request_status="正在调用本机建模工具…" if local else "正在连接在线助手…"
         if not local and not standard: self.input.delete("1.0","end")
         self.refresh_chats(index);self.persist()
-        settings,key=dict(self.config),self.key
+        settings,key=dict(self.config),self.session_keys.get(self.engine,"")
         receipts={}
         previous_build=chat.get("new_build_identity")
         previous_verified=chat.get("has_model") and chat.get("new_verified_identity")
         def post(kind,payload):
-            if not known and kind in ("workflow","built","verified"):
+            if fresh and kind in ("workflow","built","verified"):
                 remember_receipt(receipts,kind,payload)
                 if kind!="workflow":
                     return
@@ -1697,7 +1839,7 @@ class Workbench:
                     answer=run_new_drawing(context,post,stop)
                 else:
                     answer=harness_turn(prompt,directory,binding,settings,key,post,stop,context=context)
-                if not known:
+                if fresh:
                     actual_source=digest(source)
                     if source_hash and actual_source!=source_hash: raise ValueError("导入后的原图已发生变化。")
                     build=receipts.get("built")
@@ -1719,16 +1861,16 @@ class Workbench:
                             post("new_verified_identity",checked)
                             self.events.put(("built",(pid,mid,token),(verify,editor_params)))
                     elif build is not None:
-                        post("model_notice","已收到构建回执，等待 DeepSeek 调用 verify_frame 核验同一方案。")
+                        post("model_notice","已收到构建回执，等待助手重新打开 STEP 核验同一方案。")
                     elif standard or not previous_verified:
-                        post("model_notice","本轮未生成可预览或导出的已核验模型。可以在本会话继续回复 DeepSeek。")
+                        post("model_notice","本轮未生成可预览或导出的已核验模型。可以在本会话继续向助手提问。")
                     else:
                         post("model_notice","本轮没有新的模型回执。当前预览为上次核验的模型。")
                 post("reply",("local" if local else "assistant",answer))
             except Exception as exc:
                 msg=str(exc)
                 if key: msg=msg.replace(key,"[已隐藏]")
-                if not known: msg=("本机对照建模失败。" if local else "DeepSeek 在线请求失败。")+msg
+                if fresh: msg=("本机对照建模失败。" if local else "在线请求失败。")+msg
                 post("reply",("error",msg))
         threading.Thread(target=run,daemon=True).start()
 
@@ -1792,12 +1934,12 @@ class Workbench:
             self.request_status=(f"正在核对图纸 · 已审 {counts.get('reviewed_sources',0)}/{counts.get('required_sources',0)} 条图证"
                                  f" · 待判 {counts.get('pending',0)} 项")
             if self.selected_chat() is chat and not self.request[-1].is_set():
-                self.chat_info.configure(text=self.request_status)
+                self.chat_info.configure(text=public_text(self.request_status))
             return
         if kind=="progress":
             self.request_status=str(payload)
             if self.selected_chat() is chat and not self.request[-1].is_set():
-                self.chat_info.configure(text=self.request_status)
+                self.chat_info.configure(text=public_text(self.request_status))
             return
         if kind=="activity":
             chat["messages"].append({"role":"tool","content":str(payload)})
@@ -1848,7 +1990,7 @@ class Workbench:
                 chat.setdefault("has_model",False)
                 chat["last_new_error"]=content
             chat["messages"].append({"role":role,"content":content})
-            if (role=="assistant" and chat.get("drawing_agent")=="deepseek" and chat.get("has_model")
+            if (role=="assistant" and chat.get("drawing_agent") in ("deepseek","kimi") and chat.get("has_model")
                     and chat.get("new_verified_identity") and chat.get("new_verified_identity")==chat.get("new_build_identity")):
                 try:
                     write(self.chat_output(pid,token).parent/"verified_chat.json",{"drawing":mid,"chat":chat})
@@ -1858,7 +2000,7 @@ class Workbench:
         else: return
         self.persist()
         visible=self.selected_chat()
-        if kind=="reply" or (self.pid==pid and self.active==mid and visible and visible["id"]==token):
+        if kind=="reply" or (self.pid==pid and (self.active or "@assistant")==mid and visible and visible["id"]==token):
             self.on_chat()
 
     def pump(self):

@@ -1,11 +1,32 @@
+import { readFile } from 'node:fs/promises'
+
 // The headless runner creates the Agent after all siblings finish mounting.
 // Validate the actual registry before the first model request (also on resume).
 export const name = 'frame-tool-catalog'
-export const inject = ['tools', 'llm']
+export const inject = ['tools', 'llm', 'attachments']
 export function apply(ctx, config) {
   const expected = [...config.expected].sort()
   let owner
   let lastChunk = -Infinity
+  // Admit the images into the same durable user message as the text prompt.
+  // The official adapter owns resizing, file transport and reuse on resume.
+  let pending = config.images ?? []
+  ctx.on('agent/pre-step', async ({ agent }, next) => {
+    const decision = await next()
+    if (agent !== owner || !pending.length || decision.kind !== 'enter') return decision
+    const message = decision.messages.find(m => m.source.kind === 'user')
+    if (!message) return decision
+    const uploads = []
+    for (const item of pending) {
+      uploads.push({
+        type: 'image', data: await readFile(item.path, 'base64'), mediaType: item.mime, name: item.name,
+      })
+    }
+    const images = await ctx.attachments.admitPromptContent(uploads)
+    pending = []
+    return { ...decision, messages: decision.messages.map(m => m === message
+      ? { ...m, content: [...m.content, ...images] } : m) }
+  }, { global: true })
   // Headless --json publishes assistant messages only once the step commits.
   // Forward lifecycle markers, never the contents of reasoning or streamed arguments.
   function pulse(phase, turn, step, retry) {

@@ -11,6 +11,9 @@ node_modules/
 .env.*
 !.env.example
 *.dpapi
+/api-key/
+/内部技术资料/
+/汇报材料/
 *.key
 *.pem
 *.log
