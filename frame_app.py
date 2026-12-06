@@ -1,6 +1,7 @@
 """Native three-pane workbench for the parametric bicycle frame library."""
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -18,7 +19,8 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageTk
 from build import recover_pending
-from frame_assistant import connection_status, harness_turn, test_connection
+from frame_assistant import connection_status, harness_turn, remember_receipt, test_connection
+from frame_projection_view import OVERLAY_FILENAME, SHEET_TITLE, bound_projection, projection_caption
 from frame_view import FrameView
 from live_controller import LiveModels
 
@@ -30,6 +32,11 @@ NEW_DRAWING_PROMPT = (
     "请独立读取当前这张新图。用图上实体和标注判断各管件、接头的连接关系，"
     "提交你自己的建模方案，说明判断依据与仍待确认的部分。"
     "核对辅助视图和加工标注后，生成 STEP 和可编辑 FreeCAD 模型。把导出的实体逐项反查原图，对有据的遗漏进行修订，报告实测及仍缺的细节。"
+)
+_PREVIOUS_NEW_DRAWING_PROMPT = (
+    "请独立读取当前这张新图。用图上实体和标注判断各管件、接头的连接关系，"
+    "提交你自己的建模方案，说明判断依据与仍待确认的部分。"
+    "随后调用建模工具生成 STEP 和可编辑 FreeCAD 模型，重新打开 STEP 核验，并报告实测结果。"
 )
 PARAMETER_NAMES = {
     "head_length":"头管长度","head_od":"头管外径","head_bore":"头管内径",
@@ -71,6 +78,47 @@ def digest(path):
     return h.hexdigest()
 
 
+def drawing_workflow_for_chat(chat,standard=False):
+    """The modeling button's workflow follows its chat through follow-ups and desktop restarts."""
+    if chat.get("drawing_mode")!="new_drawing" or chat.get("drawing_agent")!="deepseek":
+        return None
+    if standard or chat.get("detail_workflow")=="build_and_audit":
+        return "build_and_audit"
+    # Older desktop builds saved the exact button prompt but had no workflow field.
+    first=next((m.get("content") for m in chat.get("messages",[]) if m.get("role")=="user"),None)
+    return "build_and_audit" if first in (NEW_DRAWING_PROMPT,_PREVIOUS_NEW_DRAWING_PROMPT) else None
+
+
+def windows_boot_time():
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    uptime=ctypes.windll.kernel32.GetTickCount64
+    uptime.restype=ctypes.c_ulonglong
+    return time.time()-uptime()/1000
+
+
+def interrupted_plan(chat,folder,source_hash,boot_time):
+    if (not boot_time or not source_hash or not chat or chat.get("drawing_agent")!="deepseek"
+            or not chat.get("frame_harness_session") or not chat.get("messages")
+            or chat["messages"][-1].get("role") not in ("tool","user")):
+        return None
+    if not isinstance(source_hash,str) or len(source_hash)!=64 or any(c not in "0123456789abcdef" for c in source_hash):
+        return None
+    try:
+        if (folder.parent/"frame_activity.jsonl").stat().st_mtime>=boot_time:
+            return None
+        ledger=folder/"agent_plans"
+        pointer=read(ledger/"current"/(source_hash+".json"),{})
+        plan=pointer.get("plan_sha256")
+        if (pointer.get("source_sha256")==source_hash and isinstance(plan,str) and len(plan)==64
+                and all(c in "0123456789abcdef" for c in plan) and (ledger/(plan+".json")).is_file()):
+            return plan
+    except (OSError,ValueError,AttributeError):
+        pass
+    return None
+
+
 def label(parent, text="", size=10, bold=False, color=INK, **kwargs):
     return tk.Label(parent, text=text, fg=color, bg=kwargs.pop("bg", PAPER), anchor="w",
                     font=(FONT, size, "bold" if bold else "normal"), **kwargs)
@@ -108,14 +156,20 @@ class DrawingView(tk.Canvas):
         self.bind("<B1-Motion>", self.drag)
         self.bind("<Double-Button-1>", lambda _: self.fit())
 
-    def set_image(self, path, notice=""):
+    def set_image(self, path, notice="", *, expected_sha256=None):
         self.source = None
         self.notice = notice or "此图纸暂无平面预览，可打开源文件"
         if path and path.is_file():
             try:
-                with Image.open(path) as file:
+                data=path
+                if expected_sha256:
+                    content=path.read_bytes()
+                    if hashlib.sha256(content).hexdigest()!=expected_sha256:
+                        raise ValueError("回投图已改变，请重新核验本会话的 STEP。")
+                    data=io.BytesIO(content)
+                with Image.open(data) as file:
                     self.source = file.copy() if file.mode=="L" else file.convert("RGB")
-            except OSError as exc:
+            except (OSError,ValueError) as exc:
                 self.notice = f"二维预览文件读取失败：{exc}"
         self.fit()
 
@@ -164,6 +218,7 @@ class DrawingView(tk.Canvas):
 class Workbench:
     def __init__(self, window, root=ROOT):
         self.window, self.root = window, root
+        self.boot_time=windows_boot_time()
         self.home = root/"workbench_state"
         self.store = read(self.home/"workspace.json", {})
         if "projects" not in self.store:
@@ -184,6 +239,7 @@ class Workbench:
         self.preview_key = None
         self.active = None
         self.request = None
+        self.projection_request = None
         self.request_status = ""
         self.jobs = set()
         self.unknown = {}
@@ -359,6 +415,8 @@ class Workbench:
         self.params.bind("<Return>",self.edit_param)
         self.reset_btn=button(params,"恢复图纸初始值",self.reset_values)
         self.reset_btn.pack(anchor="w",pady=6)
+        self.projection_btn=button(notes,"查看原图与 STEP 回投",self.open_projection)
+        self.projection_sheet=None
         self.notes_box=scroll_text(notes)
         self.log_box=scroll_text(logs)
 
@@ -636,6 +694,8 @@ class Workbench:
         return drafts[mid]
 
     def refresh_model(self):
+        self.projection_sheet=None
+        self.projection_btn.pack_forget()
         mid=self.active
         spec=self.models.get(mid,{})
         obj=self.unknown.get(mid,{})
@@ -709,10 +769,16 @@ class Workbench:
         self.sync_live_tab()
 
     def set_sheets(self, sheets, notice=""):
-        if getattr(self,"sheets",None)!=sheets or getattr(self,"sheet_notice",None)!=notice:
+        overlay_stamp=self.projection_sheet[1] if SHEET_TITLE in sheets and self.projection_sheet else None
+        if (getattr(self,"sheets",None)!=sheets or getattr(self,"sheet_notice",None)!=notice
+                or getattr(self,"sheet_overlay_stamp",None)!=overlay_stamp):
+            old=self.sheet.get()
+            retain=bool(old in sheets and getattr(self,"sheets",{}).get(old)==sheets[old])
             self.sheets, self.sheet_notice = sheets, notice
+            self.sheet_overlay_stamp=overlay_stamp
             self.sheet["values"]=list(sheets)
-            if sheets: self.sheet.current(0)
+            if retain: self.sheet.set(old)
+            elif sheets: self.sheet.current(0)
             else: self.sheet.set("")
             self.show_sheet()
         self.dxf_btn.state(["!disabled" if self.decoded_path() else "disabled"])
@@ -733,11 +799,12 @@ class Workbench:
             return
         key=(self.pid,self.active,str(path),stat.st_size,stat.st_mtime_ns,obj.get("source_sha256"))
         self.preview_key=key
+        overlay={SHEET_TITLE:self.projection_sheet[0]} if self.projection_sheet else {}
         if key in self.preview_results:
             sheets,_,notice=self.preview_results[key]
-            self.set_sheets(sheets,notice)
+            self.set_sheets({**sheets,**overlay},notice)
             return
-        self.set_sheets({},"正在读取原图、标注和图纸布局…")
+        self.set_sheets(overlay,"正在读取原图、标注和图纸布局…")
         if key in self.preview_tasks or self.tabs.select()!=str(self.drawing_page):
             return
         self.preview_tasks.add(key)
@@ -758,7 +825,53 @@ class Workbench:
 
     def show_sheet(self):
         path=self.sheets.get(self.sheet.get())
+        if self.sheet.get()==SHEET_TITLE:
+            folder=self.current_result()
+            if (not self.projection_sheet or not folder or not path or
+                    path not in (folder/OVERLAY_FILENAME,folder/"agent_audits"/(self.projection_sheet[1]+".png"))):
+                self.drawing.set_image(None,"回投图与当前已核验模型的会话不一致。")
+                return
+            self.drawing.set_image(path,expected_sha256=self.projection_sheet[1])
+            return
         self.drawing.set_image(path,self.sheet_notice)
+
+    def open_projection(self):
+        if self.active not in self.unknown or not self.projection_sheet:
+            return
+        self.tabs.select(self.drawing_page)
+        self.refresh_source_sheets(self.unknown[self.active])
+        if SHEET_TITLE in self.sheets:
+            self.sheet.set(SHEET_TITLE)
+            self.show_sheet()
+
+    def generate_projection(self):
+        if self.request is not None or self.active not in self.unknown:
+            return
+        chat=self.selected_chat()
+        if not chat or chat.get("drawing_agent")!="deepseek":
+            return
+        folder=self.current_result()
+        if not folder:
+            return
+        asset=self.unknown[self.active]
+        source=Path(asset["path"])
+        identity=dict(chat["new_verified_identity"])
+        options={key:copy.deepcopy(asset[key]) for key in ("confirmed_drawing_units","confirmed_dimensions") if asset.get(key)}
+        stop=threading.Event()
+        job=(self.pid,self.active,chat["id"],stop)
+        self.projection_request=self.request=job
+        self.request_status="正在本机重新打开 STEP，生成原图回投检查…"
+        self.new_readout_stamp=None
+        self.on_chat()
+        def recheck():
+            try:
+                from frame_agent_tools import recheck_projection
+                recheck_projection(source,folder,identity,stop=stop,**options)
+                error=None
+            except Exception as exc:
+                error=str(exc)
+            self.events.put(("projection_done",job,error))
+        threading.Thread(target=recheck,daemon=True).start()
 
     @staticmethod
     def set_text(box, text):
@@ -1130,6 +1243,8 @@ class Workbench:
 
     def on_chat(self,_event=None):
         chat=self.selected_chat()
+        if (self.projection_request and self.projection_request[:3]!=(self.pid,self.active,chat.get("id") if chat else None)):
+            self.projection_request[-1].set()
         self.chat_text.configure(state="normal");self.chat_text.delete("1.0","end")
         if chat:
             self.state.setdefault("last_chat",{})[self.active]=self.convos.curselection()[0]
@@ -1154,11 +1269,17 @@ class Workbench:
         self.stop_btn.state(["!disabled" if active_request and not self.request[-1].is_set() else "disabled"])
         self.send_btn.state(["!disabled" if chat and not self.request else "disabled"])
         if self.active in self.unknown:
+            resume=self.recoverable_plan(chat)
+            self.deepseek_build_btn.configure(text="继续上次建模" if resume else "让 DeepSeek 读图建模")
+            if resume and not active_request:
+                self.chat_info.configure(text="重启前已保存当前图纸的方案，可以继续建模并回读 STEP。")
             result=self.current_result() if chat and chat.get("has_model") else None
             self.show_mesh(result/"mesh.json" if result else None,chat["id"] if chat else self.active)
-            if result:
-                self.view_info.configure(text=f"最近核验模型  ·  {self.result_label(chat)}  ·  {len(self.viewer.names)} 个部件")
             self.show_new_evidence(result,chat)
+            if self.tabs.select()==str(self.drawing_page):
+                self.refresh_source_sheets(self.unknown[self.active])
+            if result:
+                self.view_info.configure(text=f"STEP 已回读  ·  {len(self.viewer.names)} 个模型部件  ·  {self.result_label(chat)}  ·  {self.new_coverage_caption}")
             if self.tabs.select()==str(self.live.page):
                 if result:
                     self.live.select_drawing(self.pid,self.active,chat["id"],result,
@@ -1184,8 +1305,23 @@ class Workbench:
 
     @staticmethod
     def result_label(chat):
-        return {"deepseek":"DeepSeek 自主读图方案","local":"本机自动工具对照"}.get(
+        label = {"deepseek":"DeepSeek 自主读图方案","local":"本机自动工具对照"}.get(
             chat.get("drawing_agent"),"历史建模结果（未记录方案来源）")
+        quality = chat.get("workflow_summary") or {}
+        if (quality and chat.get("has_model") and chat.get("drawing_agent")=="deepseek"
+                and quality.get("identity")==chat.get("new_verified_identity")==chat.get("new_build_identity")):
+            return label + " · " + quality["caption"]
+        return label
+
+    @staticmethod
+    def source_coverage_caption(coverage):
+        if not coverage:
+            return "未记录原图证据核对结果"
+        if coverage["outstanding"]:
+            return f"原图仍有 {coverage['outstanding']} 项待核对"
+        if coverage["status"]=="reviewed":
+            return "已审阅本次扫描提取的原图证据"
+        return "原图证据扫描范围不全"
 
     def show_new_evidence(self,folder,chat):
         chat_id=chat["id"] if chat else self.active
@@ -1195,10 +1331,17 @@ class Workbench:
                 and chat.get("drawing_agent")=="deepseek"):
             error="当前文件缺少一致的构建和核验回执，请在会话中重新核验模型。"
         audit_path=folder/"detail_audit.json" if folder else None
+        sidecar=folder/"projection_review.json" if folder else None
+        overlay=folder/OVERLAY_FILENAME if folder else None
         stamp=(chat_id,file.stat().st_mtime_ns if file and file.is_file() else None,
-               audit_path.stat().st_mtime_ns if audit_path and audit_path.is_file() else None,error)
+               audit_path.stat().st_mtime_ns if audit_path and audit_path.is_file() else None,
+               sidecar.stat().st_mtime_ns if sidecar and sidecar.is_file() else None,
+               overlay.stat().st_mtime_ns if overlay and overlay.is_file() else None,self.request is not None,error)
         if self.new_readout_stamp==stamp: return
         self.new_readout_stamp=stamp
+        self.projection_sheet=None
+        self.projection_btn.pack_forget()
+        self.new_coverage_caption="未记录原图证据核对结果"
         self.params.delete(*self.params.get_children())
         notes=[self.unknown[self.active]["path"]]
         if file and file.is_file():
@@ -1209,11 +1352,54 @@ class Workbench:
                 notes.append("方案来源  ·  "+self.result_label(chat))
                 if chat.get("drawing_agent")=="deepseek":
                     decision=plan.get("model_decision",{})
+                    audit=read(audit_path,{})
+                    identity={"source_sha256":plan.get("source_sha256"),"plan_sha256":decision.get("plan_sha256"),
+                              "step_sha256":report.get("independent_step_check",{}).get("step_sha256")}
+                    projection,self.projection_sheet=bound_projection(folder,identity,audit)
+                    if projection:
+                        notes.append(projection_caption(projection))
+                    if self.projection_sheet:
+                        self.projection_btn.configure(text="查看原图与 STEP 回投",command=self.open_projection)
+                    else:
+                        self.projection_btn.configure(text="生成回投检查",command=self.generate_projection)
+                    self.projection_btn.state(["disabled" if self.request else "!disabled"])
+                    self.projection_btn.pack(anchor="w",before=self.notes_box.master,padx=8,pady=5)
                     if audit_path.is_file():
-                        audit=read(audit_path,{})
                         if (audit.get("source_sha256")==plan.get("source_sha256") and
                             audit.get("plan_sha256")==decision.get("plan_sha256") and
                             audit.get("step_sha256")==report.get("independent_step_check",{}).get("step_sha256")):
+                            coverage=audit.get("source_coverage")
+                            if coverage:
+                                self.new_coverage_caption=self.source_coverage_caption(coverage)
+                                states={"unreviewed":"未经审阅","partial":"仅部分有据","deferred":"定位或形状待定",
+                                        "omitted":"本次未建","geometry_linked":"已关联实测几何",
+                                        "classified_context":"判为背景或重复投影","context":"参考资料"}
+                                totals="，".join(f"{label} {count} 项" for key,label in states.items()
+                                                if (count:=coverage["counts"].get(key,0)))
+                                evidence=[self.new_coverage_caption,totals]
+                                if coverage.get("complete_scan") is False:
+                                    evidence.append("图纸中有本次扫描无法读取的内容。")
+                                open_items=[row for row in coverage.get("items",[]) if row.get("outstanding")]
+                                for row in open_items[:40]:
+                                    evidence.append(f"• {row['label']}（{row['id']}）　{states.get(row['status'],row['status'])}　"
+                                                    +" ".join(str(row[k]) for k in ("reason","finding") if row.get(k)))
+                                if len(open_items)>40:
+                                    evidence.append(f"另有 {len(open_items)-40} 项，完整清单见结果目录 detail_audit.json。")
+                                notes.append("原图证据与三维模型\n"+"\n".join(filter(None,evidence)))
+                            else:
+                                notes.append("这份结果只记录了下列几何检查。原图证据覆盖情况需重新核验。")
+                            review=audit.get("method_review",{})
+                            topics={"tube_section":"原图管截面","turned_mount":"阶梯安装件","radial_hole":"径向孔","formed_plate":"板件成形"}
+                            choices={"in_plan":"已纳入方案","deferred":"暂缓","needs_review":"待判读"}
+                            decisions=[]
+                            for item in review.get("items",[]):
+                                topic=topics.get(item["topic"],item["topic"])
+                                choice=choices.get(item["status"],item["status"])
+                                decisions.append(" · ".join(filter(None,[topic,item.get("part"),choice,item.get("reason"),item.get("review_hint")])))
+                            for topic,reason in review.get("unassessed",{}).items():
+                                decisions.append(f"{topics.get(topic,topic)} · 本次未能判读 · {reason}")
+                            if decisions:
+                                notes.append("DeepSeek 对原图候选的取舍\n"+"\n".join(decisions))
                             labels={"matched":"符合","missing":"未检出","mismatch":"不符","unresolved":"待核对"}
                             rows=[]
                             for check in audit.get("checks",[]):
@@ -1263,7 +1449,7 @@ class Workbench:
         if not chat or not chat.get("has_model"):
             return None
         if (self.active in self.unknown and self.request
-                and self.request[:3]==(self.pid,self.active,chat["id"])):
+                and self.request is not self.projection_request and self.request[:3]==(self.pid,self.active,chat["id"])):
             return None
         path=self.chat_output(self.pid,chat["id"])
         if not self.result_ready(path): return None
@@ -1331,6 +1517,12 @@ class Workbench:
         if self.active in self.unknown:
             self.send(standard=True)
 
+    def recoverable_plan(self,chat):
+        if not chat or self.request is not None or self.active not in self.unknown:
+            return None
+        return interrupted_plan(chat,self.chat_output(self.pid,chat["id"]),
+                                self.unknown[self.active].get("source_sha256"),self.boot_time)
+
     @staticmethod
     def online_file_identity(report,folder,source_hash):
         plan=report["drawing_plan"]
@@ -1377,7 +1569,9 @@ class Workbench:
 
     def send(self,local=False,standard=False):
         chat=self.selected_chat()
+        resume=self.recoverable_plan(chat) if standard and not local else None
         user=("使用本机自动工具生成对照模型并核验 STEP。" if local else
+              "继续上次中断的建模。打开这张原图在本会话保存的当前方案，复查图元、未决候选和上次实测，按图修订，生成可编辑模型并重新打开最终 STEP 核验。" if resume else
               NEW_DRAWING_PROMPT if standard else self.input.get("1.0","end-1c").strip())
         if not user or not chat or self.request is not None: return
         if not self.finish_edit(True): return
@@ -1387,10 +1581,13 @@ class Workbench:
         if not known:
             agent="local" if local else "deepseek"
             used=chat["messages"] or chat.get("frame_harness_session") or chat.get("has_model")
-            if used and (chat.get("drawing_agent")!=agent or standard):
+            if used and (chat.get("drawing_agent")!=agent or (standard and not resume)):
                 self.new_chat()
                 chat=self.selected_chat()
             chat.update(drawing_mode="new_drawing",drawing_agent=agent)
+            workflow=drawing_workflow_for_chat(chat,standard=standard)
+            if workflow:
+                chat["detail_workflow"]=workflow
         if not local:
             status=self.connection_status()
             if not status["ready"]:
@@ -1429,16 +1626,22 @@ class Workbench:
             context.update(parameters=params,baseline_dir=baseline,decoded=self.decoded_path())
         else:
             context["mode"]="new_drawing"
-            if standard and not local:
-                context["detail_workflow"]="build_and_audit"
+            if workflow:
+                context["detail_workflow"]=workflow
         source_hash=None if known else self.unknown[mid].get("source_sha256")
-        if not known and not local:
+        if not known:
             from frame_units import confirmation_from_messages
             actual_sha=digest(source)
             if source_hash and source_hash!=actual_sha:
                 messagebox.showerror("当前图纸","原图内容已变化，请重新导入后建模。",parent=self.window)
                 return
             asset=self.unknown[mid]
+            from frame_confirmed_dimensions import bound_dimensions, explicit_dimensions
+            sizes=bound_dimensions(asset.get("confirmed_dimensions"),actual_sha)
+            sizes.update(explicit_dimensions(user))
+            if sizes:
+                asset["confirmed_dimensions"]={"source_sha256":actual_sha,"values_mm":sizes}
+                context["confirmed_dimensions"]=asset["confirmed_dimensions"]
             confirmed=confirmation_from_messages([{"role":"user","content":user}],actual_sha)
             if not confirmed:
                 stored=asset.get("confirmed_drawing_units") or {}
@@ -1461,6 +1664,8 @@ class Workbench:
         if context.get("confirmed_drawing_units"):
             unit=context["confirmed_drawing_units"]["unit"]
             prompt+=f"该原图的全图单位已由用户明确确认为 {unit}，工作台已把确认交给测量工具。沿用此确认继续原建模任务。\n"
+        if context.get("confirmed_dimensions"):
+            prompt+="本图用户指定尺寸（mm）："+json.dumps(sizes,ensure_ascii=False)+"。请省略这些字段的图元引用，工具会单列用户来源。\n"
         prompt+="用户请求\n"+user
         chat["messages"].append({"role":"user","content":user})
         if len(chat["messages"])==1:
@@ -1478,9 +1683,10 @@ class Workbench:
         previous_build=chat.get("new_build_identity")
         previous_verified=chat.get("has_model") and chat.get("new_verified_identity")
         def post(kind,payload):
-            if not known and kind in ("built","verified"):
-                receipts[kind]=payload
-                return
+            if not known and kind in ("workflow","built","verified"):
+                remember_receipt(receipts,kind,payload)
+                if kind!="workflow":
+                    return
             if kind=="built":
                 payload=(payload,editor_params)
             self.events.put((kind,(pid,mid,token),payload))
@@ -1533,6 +1739,23 @@ class Workbench:
             self.on_chat()
 
     def handle(self,kind,where,payload):
+        if kind=="projection_done":
+            if self.projection_request is not where: return
+            self.projection_request=self.request=None
+            self.request_status=""
+            self.new_readout_stamp=None
+            self.on_chat()
+            if where[-1].is_set():
+                self.status.set("本地回投检查已停止。")
+            elif payload:
+                self.status.set("回投检查失败："+payload)
+                self.chat_info.configure(text="回投检查失败："+payload)
+            elif self.projection_sheet:
+                self.status.set("已重新打开 STEP 并完成回投检查。")
+                self.open_projection()
+            else:
+                self.status.set("回投检查已完成，当前可用的图纸配准或轮廓不足。详情见图纸依据。")
+            return
         if kind=="drawing_preview":
             self.preview_tasks.discard(where)
             if payload is not None:
@@ -1559,10 +1782,18 @@ class Workbench:
         if kind=="new_build_identity":
             chat.update(new_build_identity=payload,has_model=False)
             chat.pop("new_verified_identity",None)
+            chat.pop("workflow_summary",None)
             self.persist();return
         if kind=="new_verified_identity":
             chat["new_verified_identity"]=payload
             self.persist();return
+        if kind=="workflow":
+            counts=payload.get("counts",{})
+            self.request_status=(f"正在核对图纸 · 已审 {counts.get('reviewed_sources',0)}/{counts.get('required_sources',0)} 条图证"
+                                 f" · 待判 {counts.get('pending',0)} 项")
+            if self.selected_chat() is chat and not self.request[-1].is_set():
+                self.chat_info.configure(text=self.request_status)
+            return
         if kind=="progress":
             self.request_status=str(payload)
             if self.selected_chat() is chat and not self.request[-1].is_set():
@@ -1580,6 +1811,21 @@ class Workbench:
             chat.update(has_model=True,editor_params=editor_params)
             checked=result.get("verified",{})
             message="已生成 STEP、可编辑 FreeCAD 模型和核验报告。"
+            workflow = result.get("workflow") or {}
+            identity = chat.get("new_verified_identity")
+            if (workflow.get("stage")=="verified" and identity
+                    and workflow.get("source_sha256")==identity.get("source_sha256")
+                    and workflow.get("plan_sha256")==identity.get("plan_sha256")
+                    and checked.get("step_sha256")==identity.get("step_sha256")):
+                counts = workflow["counts"]
+                title = "已回读，仍有待核项" if workflow["status"]=="partial" else "已回读本次可核项目"
+                caption = f"{title} · 图证已审 {counts['reviewed_sources']}/{counts['required_sources']}"
+                if workflow.get("unreviewed_assumptions"):
+                    caption += f" · {len(workflow['unreviewed_assumptions'])} 项近似待审"
+                if checked.get("connected") is False:
+                    caption += f" · 装配未连通（{len(checked.get('connected_sets',[]))} 组）"
+                chat["workflow_summary"] = {"identity":dict(identity), "caption":caption}
+                message += "\n" + caption + "。"
             if checked.get("valid"):
                 measurements=[]
                 for item in checked.get("parameter_checks",[]):
@@ -1589,6 +1835,11 @@ class Workbench:
                     else: continue
                     measurements.append(f'{label} {item["measured"]:g} mm')
                 message+=f'\nSTEP 独立回读得到 {checked["solid_count"]} 个有效实体。'+"，".join(measurements)
+            if result.get("detail_audit") is not None:
+                message+="\n"+self.source_coverage_caption(result["detail_audit"].get("source_coverage"))+"。"
+                outline=result["detail_audit"].get("measured_outline")
+                if outline:
+                    message+=f"\n后叉片原图与 STEP 回投通过，外轮廓 {outline['outer_edges']} 段、内环 {outline['inner_loops']} 个。"+str(outline.get("finding") or "")
             chat["messages"].append({"role":"tool","content":message})
         elif kind=="reply":
             role,content=payload

@@ -106,30 +106,175 @@ def _slot(order,axle,axle_radius):
     return result[0] if len(result)==1 else None
 
 
-def source_profiles(path,axle):
+def _curve_fraction(g,p,tol):
+    """Locate a real source endpoint on a segment or a circular arc."""
+    if "center_xy" not in g:
+        a,b=g["start_xy"],g["end_xy"]
+        v=[y-x for x,y in zip(a,b)]; norm=_dot(v,v)
+        if not norm: return None
+        t=_dot(v,[q-x for q,x in zip(p,a)])/norm
+        if not 0<t<1 or math.dist(p,[x+t*d for x,d in zip(a,v)])>tol: return None
+        return t
+    u,v=g["cos_axis_xy"],g["sin_axis_xy"]
+    delta=[x-y for x,y in zip(p,g["center_xy"])]
+    if abs(math.hypot(*delta)-math.hypot(*u))>tol: return None
+    angle=math.atan2(_dot(delta,v),_dot(delta,u))
+    sweep=g["sweep_rad"]
+    if not sweep: return None
+    t=((angle-g["start_parameter_rad"])*(1 if sweep>0 else -1))%math.tau/abs(sweep)
+    return t if 0<t<1 else None
+
+
+def _arranged_cycles(rows):
+    """Split real curves at incident source endpoints and walk the planar face boundaries.
+
+    The two sides of each edge are traversed separately. Interior seams can
+    therefore meet genuine outline edges without destroying the exterior loop.
+    """
+    from frame_infer_sections import _at,_wire
+    tolerance=.002
+    curves=[g for g in rows if _visible(g) and g["type"] in ("CIRCLE","ARC","LINE","LWPOLYLINE","POLYLINE")
+            and "start_xy" in g and ("center_xy" not in g or (
+                abs(math.hypot(*g["cos_axis_xy"])-math.hypot(*g["sin_axis_xy"]))<tolerance and
+                abs(_dot(g["cos_axis_xy"],g["sin_axis_xy"]))<tolerance*math.hypot(*g["cos_axis_xy"])))]
+    if len(curves)>400: return []
+    endpoints=[p for g in curves if g["type"]!="CIRCLE" for p in (g["start_xy"],g["end_xy"])]
+    vertices=[];adj=defaultdict(list);edges=[];used=set()
+    def node(p):
+        for j,v in enumerate(vertices):
+            if math.dist(p,v)<=tolerance: return j
+        vertices.append(p)
+        return len(vertices)-1
+    for g in curves:
+        params=[0.,1.]
+        params.extend(t for p in endpoints if (t:=_curve_fraction(g,p,tolerance)) is not None)
+        if g["type"]=="CIRCLE" and len(params)==2: continue
+        if g["type"]=="CIRCLE": params.append(.5)
+        values=sorted(set(params))
+        for a,b in zip(values,values[1:]):
+            p,q=_at(g,a),_at(g,b)
+            x,y=node(p),node(q)
+            if x==y: continue
+            mid=_at(g,(a+b)/2)
+            ident=(min(x,y),max(x,y),tuple(round(c,3) for c in mid))
+            if ident in used: continue
+            used.add(ident)
+            piece=dict(g,start_xy=vertices[x],end_xy=vertices[y])
+            if "center_xy" in piece:
+                piece.update(type="ARC",start_parameter_rad=g["start_parameter_rad"]+a*g["sweep_rad"],
+                             sweep_rad=(b-a)*g["sweep_rad"])
+            i=len(edges);edges.append((piece,x,y))
+            adj[x].append((i,False));adj[y].append((i,True))
+    # Ignore tails left by dimension marks or unfinished projections. No gap is bridged.
+    tails=[v for v in adj if len(adj[v])==1]
+    while tails:
+        v=tails.pop()
+        if len(adj[v])!=1: continue
+        i,back=adj[v].pop();_,x,y=edges[i]
+        w=x if back else y
+        adj[w].remove((i,not back))
+        if len(adj[w])==1: tails.append(w)
+    def angle(h):
+        i,back=h;g,x,y=edges[i]
+        origin=vertices[y if back else x]
+        witness=_at(g,.999 if back else .001)
+        return math.atan2(witness[1]-origin[1],witness[0]-origin[0])
+    for neighbors in adj.values():
+        neighbors.sort(key=angle)
+    walked=set(); distinct=set(); result=[]
+    for outgoing in adj.values():
+        for h in outgoing:
+            if h in walked: continue
+            order=[]; directed=[];visited_nodes=set();simple=True
+            while h not in walked:
+                walked.add(h); i,back=h;g,x,y=edges[i]; at=y if back else x;w=x if back else y
+                simple=simple and at not in visited_nodes
+                visited_nodes.add(at);directed.append(i);order.append((g,back))
+                around=adj[w];h=around[(around.index((i,not back))-1)%len(around)]
+            signature=frozenset(directed)
+            if not simple or len(order)<2 or signature in distinct: continue
+            distinct.add(signature)
+            wire=_wire(order)
+            for j,(g,back) in enumerate(order):
+                wire[1][j].update(start=g["end_xy" if back else "start_xy"],end=g["start_xy" if back else "end_xy"])
+            result.append((order,wire))
+    return result
+
+
+def _axle_circles(rows,axle):
+    """Recognize a circular datum encoded as a native circle or a closed, co-circular arc polyline."""
+    from frame_infer_sections import _area
+    groups=defaultdict(list)
+    for g in rows:
+        if g["type"] in ("LWPOLYLINE","POLYLINE"):
+            groups[(_scope(g),g["handle"])].append(g)
+        elif (g["type"]=="CIRCLE" and math.dist(g["center_xy"],axle)<1.
+              and 2<math.hypot(*g["cos_axis_xy"])<12 and _visible(g)):
+            yield g
+    for parts in groups.values():
+        first=parts[0];center=first.get("center_xy")
+        if center is None or math.dist(center,axle)>=1. or len(parts)<2: continue
+        r=math.hypot(*first["cos_axis_xy"])
+        if not 2<r<12 or any(not _visible(g) or g.get("center_xy") is None or math.dist(center,g["center_xy"])>.002
+                              or abs(r-math.hypot(*g["cos_axis_xy"]))>.002 for g in parts): continue
+        if abs(sum(abs(g["sweep_rad"]) for g in parts)-math.tau)>.001: continue
+        rings,_=_cycles(parts)
+        if len(rings)==1 and _area(rings[0][1][0])>.96*math.pi*r*r:
+            yield first
+
+
+def source_profiles(path,axle,*,axle_ref=None,geometry_scale=1.):
     """Attach exact contours to an axle datum. Flattened linework needs a witnessed open slot."""
     from frame_agent_evidence import drawing_snapshot
     from frame_infer_sections import _area,_inside
     _,rows=drawing_snapshot(path)
-    datums=[g for g in rows if g["type"]=="CIRCLE" and math.dist(g["center_xy"],axle)<1.
-            and 2<math.hypot(*g["cos_axis_xy"])<12 and _visible(g)]
+    if geometry_scale!=1.:
+        from frame_infer_sections import _metric_geometry
+        rows=[_metric_geometry(row,geometry_scale) for row in rows]
+    datums=_axle_circles(rows,axle)
     profiles=[]
     for datum in datums:
+        if axle_ref is not None and (
+                datum["handle"].upper()!=axle_ref["handle"].upper()
+                or datum["occurrence"]!=axle_ref.get("occurrence",0)
+                or math.dist(datum["center_xy"],axle)>.01):
+            continue
         radius=math.hypot(*datum["cos_axis_xy"]); scope=_scope(datum)
         # On a flat drawing the axle may lie next to unrelated frame and dimension geometry.
         # Require a closed loop, an explicit slot around this axle and compatible layer/instance.
         local=[g for g in rows if _scope(g)==scope and (scope or g.get("effective_layer")==datum.get("effective_layer"))
                and (scope or all(abs(g["bounds_xy"][i]-axle[i%2])<=max(90.,24*radius) for i in range(4)))]
         loops,circles=_cycles(local)
-        choices=[]
-        for edges,wire in loops:
-            area=_area(wire[0])
-            if area<100 or min(math.dist(axle,p) for p in wire[0])>20: continue
-            slot=_slot(edges,axle,radius)
-            if _inside(axle,wire[0]): continue  # do not fill a datum that could be a through bore
-            if not slot and (not scope or any(not min(p[i] for p in wire[0])<=axle[i]<=max(p[i] for p in wire[0])
-                                               for i in (0,1))): continue
-            choices.append((slot,area,edges,wire))
+        def boundaries(cycles,require_slot):
+            choices=[]
+            for edges,wire in cycles:
+                area=_area(wire[0])
+                if area<100 or min(math.dist(axle,p) for p in wire[0])>20: continue
+                slot=_slot(edges,axle,radius)
+                if _inside(axle,wire[0]): continue
+                if not slot and (require_slot or not scope or any(not min(p[i] for p in wire[0])<=axle[i]<=max(p[i] for p in wire[0])
+                                                   for i in (0,1))): continue
+                choices.append((slot,area,edges,wire))
+            return choices
+        choices=boundaries(loops,False)
+        arranged=False
+        cycles=_arranged_cycles([g for g in local if g["handle"]!=datum["handle"]])
+        split=boundaries(cycles,True)
+        if split:
+            # A closed chain can hide a competing outline which only closes after
+            # splitting. Compare both representations before accepting either.
+            direct=[c for c in choices if c[0]]
+            witnessed=[*direct,*split]
+            widest=max(witnessed,key=lambda x:x[1])
+            def contains(outer,inner):
+                from frame_infer_sections import _dist_segment
+                edge_pairs=list(zip(outer,outer[1:]+outer[:1]))
+                return all(_inside(p,outer) or min(_dist_segment(p,a,b) for a,b in edge_pairs)<.09 for p in inner)
+            if not all(c is widest or (set(c[0]["handles"])==set(widest[0]["handles"])
+                        and contains(widest[3][0],c[3][0])) for c in witnessed):
+                continue
+            choices=[widest]
+            arranged=all(widest is not c for c in direct)
         if not choices: continue
         supported=[item for item in choices if item[0]]
         if len(supported)>1: continue
@@ -138,7 +283,8 @@ def source_profiles(path,axle):
         threads=[]
         for order,wire in loops+circles:
             row=order[0][0]
-            if wire is outer or row is datum or not all(_inside(p,outer[0]) for p in wire[0]): continue
+            if (wire is outer or datum["handle"] in wire[2] or set(wire[2])&set(outer[2])
+                    or not all(_inside(p,outer[0]) for p in wire[0])): continue
             holes.append(wire)
             if row["type"]!="CIRCLE": continue
             minor=math.hypot(*row["cos_axis_xy"])
@@ -154,11 +300,37 @@ def source_profiles(path,axle):
                          "hole_edges":[w[1] for w in holes],"handles":handles,"outer_handles":outer[2],
                          "hole_handles":[w[2] for w in holes],"source_scope":"block" if scope else "modelspace",
                          "axle_handle":datum["handle"],"axle_mark_diameter":round(2*radius,5),
-                         "coordinate_space":"drawing_xy_mm","slot":slot,"thread_symbols":threads})
+                         "coordinate_space":"drawing_xy_mm","slot":slot,"thread_symbols":threads,
+                         "boundary_method":"source_endpoint_split_faces" if arranged else "closed_source_chain"})
+        if axle_ref is not None:
+            profiles[-1]["registration"]={"axle_handle":datum["handle"],"occurrence":datum["occurrence"],
+                                          "axle_center_xy":datum["center_xy"],"insert_path":datum.get("insert_path",[])}
     return profiles
 
 
+def registered_side_profile(path,side):
+    """Re-use only the rim placed on the exact rear axle selected for this revision."""
+    evidence=side.get("evidence",{})
+    reference=evidence.get("landmark_refs",{}).get("rear_axle",{})
+    axle=evidence.get("source_landmarks_xy",{}).get("rear_axle")
+    if side.get("drawing_unit_to_mm")!=1.0 or not axle or "handle" not in reference:
+        return None,"当前版次需要以侧视图后轴定位圆及其出现位置登记叉片。"
+    found=source_profiles(path,axle,axle_ref=reference)
+    if len(found)!=1:
+        return None,"所选后轴位置未找到属于同一图元实例的唯一叉片轮廓。"
+    plate=found[0]
+    bounds=evidence.get("view_bounds")
+    if bounds and not all(bounds[0]-.01<=x<=bounds[2]+.01 and bounds[1]-.01<=y<=bounds[3]+.01
+                          for x,y in [axle,*plate["outer_xy"]]):
+        return None,"叉片轮廓超出已提交的侧视窗口，请复核当前版次与窗口范围。"
+    plate["registration"].update(revision=evidence.get("revision"),revision_text=evidence.get("revision_text"),
+                                 view_bounds=bounds)
+    return plate,None
+
+
 def _selected_profile(path,side):
+    if side.get("evidence",{}).get("revision"):
+        return registered_side_profile(path,side)
     if side.get("drawing_unit_to_mm",1.)!=1.0:
         return None,"叉片的局部视图尚未按当前图单位配准。"
     origin=side.get("origin_drawing_xy"); axle=side.get("landmarks",{}).get("rear_axle")
@@ -174,7 +346,7 @@ def _selected_profile(path,side):
 def _summary(p):
     return {"handles":list(dict.fromkeys(p["handles"]+[p["axle_handle"]]+
                            [h for t in p["thread_symbols"] for h in t["handles"]])),
-            "source_scope":p["source_scope"],"outer_edge_count":len(p["outer_edges"]),
+            "source_scope":p["source_scope"],"boundary_method":p["boundary_method"],"outer_edge_count":len(p["outer_edges"]),
             "hole_edge_counts":[len(e) for e in p["hole_edges"]],"slot":p["slot"],
             "thread_symbols":p["thread_symbols"],"axle_mark_diameter_mm":p["axle_mark_diameter"]}
 
@@ -250,7 +422,9 @@ def dropout_audit(dxf_path, side, objects):
         wire=reference_wire(edges)
         refs.append((wire,[Part.Vertex(p) for p in samples(wire.Edges)]))
     plates=[]
-    transverse=_transverse_dimensions(dxf_path)
+    # A revision-bound side profile proves each plate's visible rim and holes.
+    # Transverse dimensions from another view require a separate registration.
+    transverse=None if side.get("evidence",{}).get("revision") else _transverse_dimensions(dxf_path)
     # Match the published STEP component labels, then measure actual B-rep geometry.
     shapes=objects if isinstance(objects,dict) else {obj.Label:obj.Shape for obj in objects if hasattr(obj,"Shape")}
     for name in ("Dropout L","Dropout R"):
@@ -309,6 +483,9 @@ def dropout_audit(dxf_path, side, objects):
         if transverse and "thickness_mm" in p and abs(p["thickness_mm"]-transverse["thickness"])>.15:
             details.append(f"{p['part']} 厚度 {p['thickness_mm']:g} mm（原图 {transverse['thickness']:g} mm）")
     summary=_summary(profile)
+    if "registration" in profile:
+        summary["registration"]=profile["registration"]
+        summary["scope"]="仅核对所选后轴实例侧视图的外轮廓、槽与孔；板厚与开档为 STEP 实测值，当前未与同版横向图证比对。"
     if transverse: summary["handles"]=list(dict.fromkeys(summary["handles"]+transverse["handles"]))
     return {"status":"matched" if overall else "mismatch","reason":"；".join(details)+"。",**summary,
             "tolerance_mm":.15,"target_station_spacing_mm":1.5,

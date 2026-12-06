@@ -65,6 +65,9 @@ def parameters(plan):
     for key in EDITABLE[:10]:
         if key not in result:
             raise ValueError("Missing dimension or explicit assumption: " + key)
+    from frame_eye_mounts_cad import plate_pairs
+    result.update({key:item["thickness_mm"] for _,item,key in plate_pairs(plan)})
+    result.update({f"eye_mount_{i}_foot_span":item["span_mm"] for i,item,_ in plate_pairs(plan) if "backing_foot" in item})
     return result
 
 
@@ -118,6 +121,9 @@ def profile_shape(plan, y, params, notes):
     holes=raw.get("holes_xy", [])
     def transform(points):
         ox,oz=side["origin_drawing_xy"]
+        if raw.get("coordinate_space")=="drawing_xy_mm":
+            scale=side.get("drawing_unit_to_mm",1.)
+            ox,oz=ox*scale,oz*scale
         return [[(x-ox)*side.get("x_sign",1),z-oz] for x,z in points]
     if raw_outline:
         outline=transform(raw_outline)
@@ -207,7 +213,47 @@ def stay_path(elevation, distances, side, y_front, y_rear, auxiliary):
     return result
 
 
-def tube_body(path,w,h,wall,analytic_arc):
+def source_round_tube(path,segments,diameter,wall):
+    """Sweep one annulus along the model-selected sequence of native lines and arcs."""
+    edges=[]
+    first=0
+    for i,segment in enumerate(segments,1):
+        last=segment["last_station"]
+        if not first<last<len(path):
+            raise ValueError("原图管路段与中心线站位不一致。")
+        if segment["kind"]=="line" and last==first+1:
+            edge=Part.makeLine(path[first],path[last])
+        elif segment["kind"]=="arc" and last>=first+2:
+            edge=Part.Arc(path[first],path[(first+last)//2],path[last]).toShape()
+        else:
+            raise ValueError("原图管路缺少构造直线或圆弧所需的站位。")
+        if edges:
+            before=edges[-1].tangentAt(edges[-1].LastParameter)
+            after=edge.tangentAt(edge.FirstParameter)
+            if before.getAngle(after)>math.radians(1):
+                raise ValueError(f"原图管路第 {i-1} 和第 {i} 段未相切。请核对原图中弯头的圆弧，"
+                                 "或确认两段是否是各自独立的焊接件。")
+        edges.append(edge)
+        first=last
+    if first!=len(path)-1:
+        raise ValueError("原图管路未覆盖完整中心线。")
+    route=Part.Wire(edges)
+    tangent=edges[0].tangentAt(edges[0].FirstParameter)
+    def sweep(radius):
+        profile=Part.Wire([Part.makeCircle(radius,path[0],tangent)])
+        return route.makePipeShell([profile],True,False)
+    radius=diameter/2
+    outer=sweep(radius)
+    body=cad.cut(outer,sweep(radius-wall))
+    expected=math.pi*(radius**2-(radius-wall)**2)*route.Length
+    if len(body.Solids)!=1 or not body.isValid() or abs(body.Volume-expected)>.003*expected:
+        raise ValueError("原图圆管扫掠的实际体积与中心线长度、管径及壁厚不符。请核对折弯半径与截面。")
+    return body,outer
+
+
+def tube_body(path,w,h,wall,analytic_arc,source_segments=None):
+    if source_segments and abs(w-h)<1e-7:
+        return source_round_tube(path,source_segments,w,wall)
     if analytic_arc and len(path)>2 and abs(w-h)<1e-7:
         edge=Part.Arc(path[0],path[len(path)//2],path[-1]).toShape()
         normal=edge.tangentAt(edge.FirstParameter)
@@ -223,6 +269,53 @@ def tube_body(path,w,h,wall,analytic_arc):
     outer=cad.loft_solid([(p,w,h) for p in path])
     inner=cad.loft_solid([(p,w-2*wall,h-2*wall) for p in path])
     return cad.cut(outer,inner),outer
+
+
+def measured_stay(path, end, side_sign, width, height, wall, params):
+    """Use measured tip and shoulder stations. The drawing fixes both axial limits."""
+    if end.get("placement_conflict"):
+        raise ValueError("所选叉管终点越过原图封口，请按已核实的管端站位重新提交。")
+    rear=xz(end["side_end_xz"]); front=unit(xz(end["axis_toward_front_xz"]))
+    # Walk the existing route rear-to-front. A curved upstream path need not
+    # be monotonic in the direction of the final straight segment.
+    projected=[(0.,path[-1])]
+    for p in reversed(path[:-1]):
+        distance,previous=projected[-1]
+        projected.append((distance+math.hypot(previous.x-p.x,previous.z-p.z),p))
+    if math.hypot(path[-1].x-rear.x,path[-1].z-rear.z)>.35:
+        raise ValueError("所选后叉终点与实测端盖站位不符。")
+    measured=end["sides"]["positive" if side_sign>0 else "negative"]["stations"]
+    extent=measured[-1]["distance_mm"]
+    # Altering the drop-out spacing moves the two registered auxiliary views
+    # symmetrically. Their measured offsets are signed relative to the wheel.
+    reference_gap=end["source_rear_spacing_mm"]
+    delta=(params["rear_spacing"]-reference_gap)/2 if reference_gap is not None else 0.
+    at=lambda t:_interpolate(projected,t)
+    anchors=[]
+    for source in measured:
+        t=source["distance_mm"]
+        lateral=source["lateral_mm"]
+        if lateral is None:lateral=side_sign*at(t).y-delta
+        anchors.append((t,side_sign*(lateral+delta),source["width_mm"],source["height_mm"]))
+    stations=[]
+    outside=[u for u,p in projected if u>extent+1e-3]
+    # Insert original route samples between measured stations where possible,
+    # preserving the lateral trajectory already fixed outside the tapered end.
+    positions=sorted([*outside,*[u for u,*rest in anchors],
+                      *[u for u,p in projected if 0<u<extent and all(abs(u-a[0])>1 for a in anchors)]])
+    for u in positions:
+        if u>extent:
+            stations.append((at(u),width,height));continue
+        center=rear+front*u
+        center.y=_interpolate([(a[0],a[1]) for a in anchors],u)
+        sw=_interpolate([(a[0],a[2]) for a in anchors],u)
+        sh=_interpolate([(a[0],a[3]) for a in anchors],u)
+        if min(sw,sh)<=2*wall:raise ValueError("后叉压扁末端宽高不足以保留所选壁厚。")
+        stations.append((center,sw,sh))
+    stations.reverse()
+    outside=cad.loft_solid(stations,ruled=True)
+    inside=cad.loft_solid([(p,w-2*wall,h-2*wall) for p,w,h in stations],ruled=True)
+    return cad.cut(outside,inside),outside,[p for p,w,h in stations]
 
 
 def attaches_to_midspan(endpoints, path, radius):
@@ -264,8 +357,25 @@ def assemble(plan, params):
     seat=fittings.machine_seat_slot(seat,plan,params,notes)
     seat=main_solid(seat.cut(bb_cut),"Seat tube",notes)
     parts=[("Head tube",head),("Bottom bracket",crank),("Seat tube",seat)]
+    if plan.get("radial_drills"):
+        from frame_drawing_drills_cad import apply_drill
+        hosts=dict(parts)
+        for item in plan["radial_drills"]:
+            name=item["host"]
+            hosts[name]=apply_drill(hosts[name],item,params)
+            notes.extend(item.get("assumptions",[]))
+        parts=list(hosts.items())
     cutters=[("头管",cad.solid_cylinder(bottom,top,params["head_od"])),("五通",bb_cut),
              ("座管",cad.solid_cylinder(seat_base,seat_top,params["seat_od"]))]
+    pivot_receivers=[]
+    for i,item in enumerate(plan.get("pivot_carriers",[]),1):
+        from frame_pivot_carriers_cad import make_carrier, carrier_receivers
+        if abs(item["bb_clearance_mm"]-params["bb_od"])>.12 or abs(item["bb_width_mm"]-params["bb_width"])>.12:
+            raise ValueError("枢轴总成的五通孔径或宽度与当前五通基准不匹配。")
+        parts.extend((f"Drawing pivot {i} {key}",body) for key,body in make_carrier(item).items())
+        pivot_receivers.append((f"枢轴总成 {i}",xz(item["target_xz"]),item["sleeve_od"]/2,
+                                xz(item["bb_xz"]),item["bb_clearance_mm"]/2,carrier_receivers(item)))
+        notes.extend(item.get("assumptions",[]))
     plates={}
     # Persisted plans created before signed rider-side registration used R for +Y.
     # Preserve their native recompute, while new X-forward/Z-up plans put the rider's right at -Y.
@@ -277,6 +387,7 @@ def assemble(plan, params):
         plate=main_solid(profile_shape(plan,y,params,notes),"Dropout "+side,notes)
         plates[sign]=plate
         parts.append(("Dropout "+side,plate))
+    drawn_sections={entry["member_index"]:entry for entry in plan.get("drawn_tube_sections",[])}
     bodies=[]
     for i,item in enumerate(plan["side"]["members"]):
         role=item["role"]
@@ -303,10 +414,26 @@ def assemble(plan, params):
                 notes.append(f"{role}: 缺少已配准的横向轨迹，前后接头间按线性插值。")
             if aux:
                 notes.append(f"{role}: 按展开图横移轨迹配准，两端与轴距方向的连接位置对齐。")
-            body,outer=tube_body(path,width,height,wall,not is_stay and item.get("radius_mm"))
+            end_profile=plan["sections"].get("stay_ends",{}).get(role) if is_stay else None
+            if i+1 in drawn_sections:
+                from frame_drawn_tube_sections_cad import make_drawn_tube
+                spec=drawn_sections[i+1]
+                body,outer=make_drawn_tube(path,spec,wall)
+                width,height=spec["width_mm"],spec["height_mm"]
+                notes.extend(spec.get("assumptions",[]))
+            elif end_profile:
+                body,outer,path=measured_stay(path,end_profile,sign,width,height,wall,params)
+                notes.append(f"{role}："+end_profile["assumption"])
+            else:
+                body,outer=tube_body(path,width,height,wall,not is_stay and item.get("radius_mm"),
+                                     item.get("source_path_segments") if not is_stay else None)
             bodies.append((label,role,path,body,outer,max(width,height)/2,sign))
     for label,role,path,body,_outer,_radius,sign in bodies:
         local_cutters=list(cutters)
+        for name,pivot,pivot_radius,datum,datum_radius,receivers in pivot_receivers:
+            if any(math.hypot(p.x-c.x,p.z-c.z)<=r for p in (path[0],path[-1])
+                   for c,r in ((pivot,pivot_radius),(datum,datum_radius))):
+                local_cutters.extend((name,receiver) for receiver in receivers)
         if sign:
             local_cutters.append(("左后叉片" if sign==left_sign else "右后叉片",plates[sign]))
         for other,other_role,trace,_inner,outer,radius,_sign in bodies:
@@ -359,6 +486,24 @@ def assemble(plan, params):
     if not any(i["role"] in ("main","brace") for i in plan["side"]["members"]):
         raise ValueError("No side-view front members supported by the drawing")
     parts.extend(fittings.make_fittings(plan,params,parts,notes))
+    if plan.get("eye_links"):
+        from frame_eye_links_cad import make_eye_link
+        for i,item in enumerate(plan["eye_links"],1):
+            body,spring=make_eye_link(item)
+            parts.extend([(f"Drawing eye link {i}",body),(f"Drawing coil {i}",spring)])
+            notes.extend(item.get("assumptions",[]))
+    if plan.get("turned_parts"):
+        from frame_drawing_turns_cad import make_turned_part
+        for i,item in enumerate(plan["turned_parts"],1):
+            parts.append((f"Drawing turn {i}",make_turned_part(item,parts)))
+            notes.extend(item.get("assumptions",[]))
+    if plan.get("profile_extrusions"):
+        from frame_profile_extrusions_cad import make_profile
+        for i,item in enumerate(plan["profile_extrusions"],1):
+            parts.append((f"Drawing extrusion {i}",make_profile(item)))
+            notes.append(f"Drawing extrusion {i}：{item['name']}。{item['reason']}")
+            if item["registration"].get("lateral_basis")=="model_interpreted":
+                notes.append(f"{item['name']} 的横向厚度与离轴距离已量取；辅助视图的左右朝向由模型判读，缺少独立左右标记。")
     return parts,list(dict.fromkeys(notes))
 
 
@@ -401,14 +546,34 @@ def write_document(plan,params,parts,path):
         sheet.Label="车架尺寸（双击编辑）"
         for col,title in zip("ABC",("参数","当前尺寸","图纸依据")):
             sheet.set(col+"1",title)
-        evidence=plan["sections"].get("evidence",{})
+        evidence=dict(plan["sections"].get("evidence",{}))
+        from frame_eye_mounts_cad import plate_pairs
+        labels=dict(LABELS)
+        for index,item,key in plate_pairs(plan):
+            labels[key]=f"双眼件第 {index} 处耳板厚度（暂估）"
+            evidence[key]={"method":item["assumptions"][1],"handles":item["handles"][:2]}
+            if item.get("backing_foot"):
+                span_key=f"eye_mount_{index}_foot_span"
+                labels[span_key]=f"第 {index} 处耳板底脚跨宽（推定）"
+                evidence[span_key]={"method":"按两耳内端之间跨接推定。底脚侧影有图据，横向完整形状待核。",
+                                    "handles":item["backing_foot"]["handles"]}
         for i,(key,v) in enumerate(params.items(),2):
-            sheet.set(f"A{i}",LABELS.get(key,key))
+            sheet.set(f"A{i}",labels.get(key,key))
             sheet.set(f"B{i}",f"{v:.13g} mm")
             details=evidence.get(key,{})
             sheet.set(f"C{i}",str(details.get("method",""))+" "+", ".join(map(str,details.get("handles",[]))))
         sheet.setColumnWidth("A",160)
         sheet.setColumnWidth("C",440)
+        if plan.get("drawn_tube_sections"):
+            for col,title in zip("EFGHI",("原图截面记录","完工宽 mm","完工高 mm","名义壁厚 mm","所选图元")):
+                sheet.set(col+"1",title)
+            for row,spec in enumerate(plan["drawn_tube_sections"],2):
+                sheet.set(f"E{row}",spec["name"])
+                for col,key in zip("FGH",("width_mm","height_mm","wall_mm")):
+                    sheet.set(f"{col}{row}",f"{spec[key]:.9g}")
+                sheet.set(f"I{row}",", ".join(spec["handles"]))
+            sheet.setColumnWidth("E",160)
+            sheet.setColumnWidth("I",330)
         driver=doc.addObject("App::FeaturePython","FrameRecipe")
         driver.Label="二维图纸推导模型"
         driver.addProperty("App::PropertyString","DrawingRecipe")
@@ -497,6 +662,88 @@ def connection_groups(shapes,tolerance=.1):
     return sorted(groups,key=len,reverse=True)
 
 
+def closest_disconnections(shapes,groups):
+    """Give the model actual witness points it can project back into the drawing."""
+    if len(groups)<2:
+        return []
+    boxes={label:shape.BoundBox for label,shape in shapes.items()}
+    def lower_bound(a,b):
+        def gap(axis):
+            lo,hi=axis+"Min",axis+"Max"
+            return max(0,getattr(a,lo)-getattr(b,hi),getattr(b,lo)-getattr(a,hi))
+        return math.hypot(*(gap(axis) for axis in "XYZ"))
+    results=[]
+    for group in groups[1:13]:
+        pairs=sorted((lower_bound(boxes[a],boxes[b]),a,b)
+                     for a in group for b in shapes if b not in group)
+        best=float("inf"); result=None
+        for bound,a,b in pairs:
+            if bound>=best:
+                break
+            distance,points,_=shapes[a].distToShape(shapes[b])
+            if distance<best and points:
+                best=distance
+                result={"components":[a,b],"distance_mm":round(distance,5),
+                        "closest_points_xyz_mm":[[round(x,5) for x in p] for p in points[0]]}
+        if result:
+            results.append(result)
+    return results
+
+
+def _measure_drawing_features(shapes,plan,params):
+    checks=[]
+    if plan.get("pivot_carriers"):
+        from frame_pivot_carriers_cad import measure_carrier, measure_carrier_interfaces
+        for i,item in enumerate(plan["pivot_carriers"],1):
+            prefix=f"Drawing pivot {i} "
+            components={name[len(prefix):]:shape for name,shape in shapes.items() if name.startswith(prefix)}
+            checks.extend(measure_carrier(components,item,i))
+            checks.extend(measure_carrier_interfaces(shapes,components,plan,item,i))
+    if plan.get("eye_links"):
+        from frame_eye_links_cad import measure_eye_link
+        for i,item in enumerate(plan["eye_links"],1):
+            checks.extend(measure_eye_link(shapes[f"Drawing eye link {i}"],shapes[f"Drawing coil {i}"],item,i))
+    if plan.get("profile_extrusions"):
+        from frame_profile_extrusions_cad import measure_profile
+        for i,item in enumerate(plan["profile_extrusions"],1):
+            checks.extend(measure_profile(shapes[f"Drawing extrusion {i}"],item,i))
+    if plan.get("turned_parts"):
+        from frame_drawing_turns_cad import measure_turned_part
+        for i,item in enumerate(plan["turned_parts"],1):
+            checks.extend(measure_turned_part(shapes[f"Drawing turn {i}"],item,i,shapes))
+    if plan.get("radial_drills"):
+        from frame_drawing_drills_cad import measure_drill
+        for i,item in enumerate(plan["radial_drills"],1):
+            checks.extend(measure_drill(shapes[item["host"]],item,i,params))
+    if plan.get("drawn_tube_sections"):
+        from frame_drawn_tube_sections_cad import measure_drawn_section
+        for i,item in enumerate(plan["drawn_tube_sections"],1):
+            n=item["member_index"]
+            name=plan["side"]["members"][n-1]["name"]
+            checks.extend(measure_drawn_section(shapes[f"{n:02d} {name}"],item,i))
+    forming_index=0
+    measured_choices=set()
+    for i,plate in enumerate(plan["sections"].get("bridges",[]),1):
+        for rib in plate.get("press_ribs",[]):
+            if "forming_candidate" not in rib:
+                continue
+            from frame_forming_readback import measure_forming_station
+            entry=next((r for r in plate.get("forming_candidates",[]) if r["id"]==rib["forming_candidate"]),None)
+            if entry is None:
+                raise ValueError("已选压筋失去两视图配准记录。")
+            choice=(plate.get("source_feature_id"),entry["id"],rib["station_basis"])
+            if choice in measured_choices:
+                raise ValueError("同一板件的压筋站位被重复使用。")
+            measured_choices.add(choice)
+            forming_index+=1
+            checks.extend(measure_forming_station(shapes[f"Stay bridge {i}"],plate,entry,rib["station_basis"],forming_index))
+    expected_choices={(c["bridge"],c["candidate"],c["station_basis"]) for c in
+                      plan.get("model_decision",{}).get("formed_plate_choices",[]) if c["station_basis"]!="defer"}
+    if measured_choices!=expected_choices:
+        raise ValueError("已选压筋站位与传入 CAD 的工件不一致。")
+    return checks
+
+
 def verify(directory):
     out=Path(directory).resolve()
     report=read(out/"validation.json")
@@ -565,6 +812,17 @@ def verify(directory):
                            "unit":"deg" if key=="head_angle" else "mm","passed":abs(v-target)<=.08})
         groups=connection_groups(shapes)
         checks.extend(fittings.measure_fittings(plan,params,shapes))
+        forming=any(c["station_basis"]!="defer" for c in plan.get("model_decision",{}).get("formed_plate_choices",[]))
+        if forming or any(plan.get(k) for k in ("profile_extrusions","turned_parts","radial_drills",
+                                                "drawn_tube_sections","eye_links","pivot_carriers")):
+            checks.extend(_measure_drawing_features(shapes,plan,params))
+            native=App.openDocument(str(out/"parametric.FCStd"))
+            try:
+                native_shapes={obj.Label:obj.Shape for obj in native.Objects if obj.TypeId=="Part::Feature"}
+                checks.extend({**row,"field":"fcstd_"+row["field"]}
+                              for row in _measure_drawing_features(native_shapes,plan,params))
+            finally:
+                App.closeDocument(native.Name)
         registration=fittings.registration_readback(plan,shapes)
         if plan['side'].get('lateral_axis')=='positive_y_rider_left':
             for label,y,expected in [('Dropout R',right.Center.y,-1),('Dropout L',left.Center.y,1)]:
@@ -576,10 +834,17 @@ def verify(directory):
                     if expected is None or abs(expected)<.2 or (field=='end-view side' and not row['end_lateral_observed']):continue
                     checks.append({'field':row['component']+' '+field,'expected':1 if expected>0 else -1,
                                    'measured':1 if value>0 else -1 if value<0 else 0,'unit':'sign(Y)','passed':value*expected>0})
-        return {"valid":len(groups)==1 and all(c["passed"] for c in checks),"part_count":len(objects),"solid_count":count,
+        connected=len(groups)==1
+        decision=plan.get("model_decision",{})
+        partial=(decision.get("provenance")=="model_submitted" and decision.get("build_scope")=="partial"
+                 and decision.get("workflow",{}).get("status")=="partial")
+        return {"valid":all(c["passed"] for c in checks) and (connected or partial),
+                "assembly_status":"connected" if connected else "incomplete_disconnected",
+                "part_count":len(objects),"solid_count":count,
                 "parameter_checks":checks,"step_sha256":sha,"connected":len(groups)==1,
                 "fitting_registration":registration,
-                "contact_tolerance_mm":.1,"connected_sets":groups,"kernel":report["kernel"],
+                "contact_tolerance_mm":.1,"connected_sets":groups,"closest_disconnections":closest_disconnections(shapes,groups),
+                "kernel":report["kernel"],
                 "bbox_mm":report["step_readback"]["bbox_mm"],"construction_notes":report["construction_notes"]}
     finally:
         App.closeDocument(doc.Name)

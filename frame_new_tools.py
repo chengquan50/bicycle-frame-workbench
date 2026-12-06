@@ -44,10 +44,14 @@ def _digest(file):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+class DrawingReadbackError(ValueError):
+    """The exported geometry failed an independent, reproducible STEP measurement."""
+
+
 class NewDrawingTools:
     definitions = NEW_TOOLS
 
-    def __init__(self, source, output_dir, stop=None, python=None, scratch=None):
+    def __init__(self, source, output_dir, stop=None, python=None, scratch=None, confirmed_drawing_units=None):
         self.source = Path(source).resolve() if source else None
         self.output = Path(output_dir).resolve()
         self.python = python or sys.executable
@@ -58,6 +62,8 @@ class NewDrawingTools:
         self.dxf = None
         self.converter = None
         self.plan = None
+        self.confirmed_drawing_units = confirmed_drawing_units
+        self._unit_info = None
 
     def close(self):
         if self.session:
@@ -95,7 +101,14 @@ class NewDrawingTools:
         else:
             raise ValueError("尺寸读取使用 dimensions，查找句柄或图面范围请使用 geometry。")
         return {"ok":evidence.get("status")!="unsupported_binary","mode":"new_drawing","source":self.source.name,
-                "sha256":self.sha,"decoder":self.converter,"evidence":evidence,"next_step":"get_frame_recipe"}
+                "sha256":self.sha,"decoder":self.converter,"evidence":evidence,
+                "unit_resolution":self._units(),"next_step":"get_frame_recipe"}
+
+    def _units(self):
+        from frame_units import bound_unit, drawing_unit_info
+        if self._unit_info is None:
+            self._unit_info=drawing_unit_info(self._decode(),bound_unit(self.confirmed_drawing_units,self.sha))
+        return self._unit_info
 
     def _previous(self):
         report=self.output/"validation.json"
@@ -110,26 +123,27 @@ class NewDrawingTools:
         from frame_infer_sections import infer_sections
         from frame_infer_side import infer_side
         path=self._decode()
-        if inspect_dxf(path,limit=1).get("units_code")!=4:
-            raise ValueError("目前自动复原需要模型空间单位明确为毫米。请先在 CAD 中确认比例和单位，另存毫米 DXF。")
+        units=self._units()
+        if units["status"]!="resolved":
+            raise ValueError(units["detail"])
         if self.plan is None or guide is not None or dimension_guide is not None:
             prior=self.plan or self._previous()
             if guide is None: guide=prior.get("side_guide")
             if dimension_guide is None: dimension_guide=prior.get("dimension_guide",{})
             if not isinstance(dimension_guide,dict) or set(dimension_guide)-set(EDITABLE):
                 raise ValueError("尺寸指引含未支持的参数。")
-            side=guided_side(path,guide) if guide is not None else infer_side(path)
+            side=guided_side(path,guide,unit_info=units) if guide is not None else infer_side(path,unit_info=units)
             side['lateral_axis']='positive_y_rider_left'
-            sections=infer_sections(path,side)
+            sections=infer_sections(path,side,unit_info=units)
             for key,ref in dimension_guide.items():
-                value=dimension_from_entity(path,ref)
+                value=dimension_from_entity(path,ref,unit_info=units)
                 if value<=0: raise ValueError("驱动尺寸必须大于零。")
                 sections["values"][key]=round(value,6)
                 sections["evidence"][key]={"method":"selected_drawing_geometry","handles":[ref["handle"]],
                                            "measurement":ref["measure"],"value_mm":value}
             fittings=infer_fittings(path,side,sections)
             plan={"schema":2,"mode":"new_drawing","source":self.source.name,"source_sha256":self.sha,
-                  "decoder":self.converter,"units":"mm","side":side,"sections":sections,
+                  "decoder":self.converter,"units":"mm","unit_resolution":units,"side":side,"sections":sections,
                   "dimension_guide":dimension_guide,"fittings":fittings["fittings"],
                   "unresolved_fittings":fittings["unresolved"]}
             if guide is not None:
@@ -161,7 +175,20 @@ class NewDrawingTools:
         run_cad_process(self.python,[ROOT/"frame_new_kernel.py","verify",directory,result],self.stop)
         measured=_read(result)
         if not measured.get("valid"):
-            raise ValueError("本次 STEP 未通过独立回读，请检查图面依据和构造参数。")
+            failed=[{k:entry[k] for k in ("field","expected","measured","unit","tolerance") if k in entry}
+                    for entry in measured.get("parameter_checks",[]) if not entry.get("passed")]
+            problems=[]
+            if measured.get("connected") is False:
+                groups=measured.get("connected_sets",[])
+                problems.append("在接触容差 "+str(measured.get("contact_tolerance_mm"))+
+                                " mm 下分为 "+str(len(groups))+" 组："+json.dumps(groups,ensure_ascii=False))
+                if measured.get("closest_disconnections"):
+                    problems.append("分离零件最近实测距离和两边界点 (mm)："+
+                                    json.dumps(measured["closest_disconnections"],ensure_ascii=False))
+            if failed:
+                problems.append("不符的实测项："+json.dumps(failed[:16],ensure_ascii=False))
+            detail="\n".join(problems) or "回读未能取得有效实体。"
+            raise DrawingReadbackError("本次 STEP 未通过独立回读。\n"+detail+"\n请根据原图修改相关构件或登记仍未建的部位。")
         return measured
 
     def _build(self, overrides, work):
@@ -218,7 +245,8 @@ class NewDrawingTools:
 
 def run_new_drawing(context, post, stop):
     """Offline UI command using the same four methods exposed to the official agent."""
-    tools=NewDrawingTools(context["source"],context["output_dir"],stop=stop)
+    tools=NewDrawingTools(context["source"],context["output_dir"],stop=stop,
+                          confirmed_drawing_units=context.get("confirmed_drawing_units"))
     try:
         for name,label in (("inspect_drawing","读取当前图纸"),("get_frame_recipe","从图面识别车架"),
                            ("build_frame","构建参数化实体"),("verify_frame","重新打开 STEP 实测尺寸")):

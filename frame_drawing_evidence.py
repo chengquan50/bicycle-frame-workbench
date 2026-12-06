@@ -82,8 +82,8 @@ def _records(stream, detailed=False):
             elif header_key in ("$INSUNITS", "$ACADVER", "$DWGCODEPAGE"):
                 header[header_key] = raw.strip()
                 header_key = None
-        elif (section in (b"ENTITIES", b"BLOCKS") or detailed and section==b"TABLES" and kind in (b"LAYER",b"VIEW")) and (
-                code in _RECORD_FIELDS or detailed and code in (12, 22, 30, 31, 32, 44, 45, 71, 210, 220, 230)):
+        elif (section in (b"ENTITIES", b"BLOCKS") or detailed and section==b"TABLES" and kind in (b"LAYER",b"VIEW",b"BLOCK_RECORD")) and (
+                code in _RECORD_FIELDS or detailed and code in (12, 22, 30, 31, 32, 44, 45, 71, 210, 220, 230, 340)):
             value = raw.rstrip(b"\r\n")[:1024]
             fields.setdefault(code, value)
             if detailed and kind==b"MTEXT" and code==3:
@@ -92,6 +92,8 @@ def _records(stream, detailed=False):
                     fields["leading_text"]=prior+value
             if detailed and kind in (b"LWPOLYLINE", b"SPLINE") and code in (10, 20, 41, 42):
                 fields.setdefault("vertices", []).append((code, value))
+            if detailed and kind == b"LEADER" and code in (10,20):
+                fields.setdefault("leader_vertices", []).append((code,value))
     raise ValueError("DXF 缺少 EOF 文件结束标志。")
 
 

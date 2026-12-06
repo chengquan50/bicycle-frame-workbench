@@ -5,8 +5,11 @@ import re
 import numpy as np
 
 from frame_drawing_evidence import query_geometry
+from frame_agent_evidence import dimensioned_diameter_tuple,section_extent_pairs
 from frame_drawing_guide import POINTS, ROLES
 from frame_units import CAD_UNITS, drawing_unit_info
+from frame_route_witness import RouteWitness
+from frame_section_axes import SectionAxisCheck
 
 
 def _obj(properties, required=(), description=None):
@@ -32,7 +35,7 @@ _LEAF = _obj({"handle":_HEX,"occurrence":_OCC,"point":_enum(*POINTS)},["handle",
 _POINT = {"oneOf":[_LEAF, _obj({"midpoint":_arr(_LEAF,2,2)},["midpoint"]),
                    _obj({"intersection":_arr(_ENT,2,2)},["intersection"])]}
 _MEASURES = ("length","diameter","dimension","head_inner","head_outer","stock_od","stock_wall",
-             "ellipse_width","ellipse_height")
+             "ellipse_width","ellipse_height","extent1","extent2")
 _DIM = {"oneOf":[_obj({"handle":_HEX,"occurrence":_OCC,"measure":_enum(*_MEASURES)},["handle","measure"]),
                  _obj({"handles":_arr(_ENT,2,2),"measure":_enum("spacing")},["handles","measure"])]}
 _SEGMENT = _obj({"kind":_enum("centerline","paired_contours","arc3","points"),"handles":_arr(_ENT,1,2),
@@ -158,9 +161,27 @@ def _plain(row):
     return re.sub(r"%%c","Ø",label,flags=re.I).replace("{","").replace("}","").replace("\\P"," ")
 
 
+def _uses_dimension_value(label):
+    """DXF <> displays the true measured value, including after a descriptive prefix."""
+    if label in ("","<>"):
+        return True
+    # A prefix may name the feature. Embedded numbers, a replacement value, dimensional
+    # formulas and typed diameter/radius designations cannot serve as a linear dimension.
+    prefix,token,suffix=label.partition("<>")
+    if not token or not re.fullmatch(r"[\w\s.：:()\-]*",prefix) or re.search(r"\d|[ØøΦφ⌀]",prefix):
+        return False
+    if prefix.strip().lower() in ("r","dia","diameter","radius","直径","半径"):
+        return False
+    return not suffix.strip()
+
+
 _N=r"(\d+(?:\.\d+)?)"
-_STOCK=re.compile(r"[ØΦφ?⌀]\s*"+_N+r"\s*[*×X]\s*"+_N+r"\s*T\b",re.I)
-_OVAL=re.compile(r"OVAL\s*[（(]?\s*"+_N+r"\s*[*×X]\s*"+_N,re.I)
+_AXIS_PAIR=r"\d+(?:\.\d+)?\s*[*×X]\s*\d+(?:\.\d+)?"
+_PAREN_AXES=rf"(?:\(\s*{_AXIS_PAIR}\s*\)|（\s*{_AXIS_PAIR}\s*）)"
+# Some tube notes give two finished extents between the stock OD and the wall.
+# Only the OD and wall are captured here. Extents alone do not establish an ellipse.
+_STOCK=re.compile(r"[ØΦφ?⌀]\s*"+_N+rf"\s*(?:{_PAREN_AXES}\s*)?[*×X]\s*"+_N+r"\s*T\b",re.I)
+_OVAL=re.compile(r"(?:OVAL|ELLIPSE|椭圆|橢圓)\s*[:：]?\s*[（(]?\s*"+_N+r"\s*[*×X]\s*"+_N,re.I)
 _HEAD=re.compile(r"[ØΦφ?⌀]\s*"+_N+r"\s*[*×X]\s*[ØΦφ?⌀]\s*"+_N+r"\s*[*×X]\s*(<>|\d+(?:\.\d+)?)",re.I)
 
 
@@ -250,12 +271,18 @@ class _Sources:
             _check(row["type"]=="ELLIPSE" and abs(row["sweep_rad"]-math.tau)<.001,"截面宽高需要完整椭圆。")
             i=0 if how=="ellipse_width" else 1
             return 2*math.hypot(row["cos_axis_xy"][i],row["sin_axis_xy"][i])*self.scale
+        if how in ("extent1","extent2"):
+            label=_plain(row)
+            pairs=section_extent_pairs(label)
+            _check(len(pairs)==1,f"{row['handle']} 原文「{label[:96]}」须有唯一一组成形截面尺寸，"
+                   "可读取料管直径后的括号尺寸或带截面标识的两轴。请勿用两处截面或未注明用途的数字推断。")
+            return pairs[0][int(how[-1])-1]*self.scale
         if how=="dimension":
             pts=row.get("extension_points_xy",[]);v=row.get("measurement_in_definition")
             _check(row["type"]=="DIMENSION",f"图元是 {row['type']}；dimension 只读线性尺寸标注。")
             label=_plain(row).strip()
-            if label not in ("","<>"):
-                if _HEAD.search(label):
+            if not _uses_dimension_value(label):
+                if _HEAD.search(label) or dimensioned_diameter_tuple(row,label):
                     hint="复合头管标注请用 head_inner / head_outer（短格式 dims.head）；轴长按所选两端计算。"
                 elif _STOCK.search(label):
                     hint="管料复合标注请用 stock_od / stock_wall（座管短格式 dims.seat）。"
@@ -267,8 +294,8 @@ class _Sources:
             _check(math.isclose(v,distance,rel_tol=1.e-4,abs_tol=.05/self.scale),
                    f"标注测量值为 {v*self.scale:g} mm，两界点距离为 {distance*self.scale:g} mm，不能作为同一长度。")
             return v*self.scale
-        regex=_HEAD if how.startswith("head_") else _STOCK
-        match=regex.search(_plain(row))
+        label=_plain(row)
+        match=(_HEAD.search(label) or dimensioned_diameter_tuple(row,label)) if how.startswith("head_") else _STOCK.search(label)
         _check(match,f"图元 {row['handle']} 没有 {how} 所需的管件标注。")
         a,b=map(float,match.groups()[:2])
         value={"head_inner":min(a,b),"head_outer":max(a,b),"stock_od":a,"stock_wall":b}[how]
@@ -404,13 +431,61 @@ def _assemble_path(src,m,local):
         segments.append(pts)
         if gap is not None:
             gaps.append(gap)
-    path=[]
+    path=[];spans=[]
     for pts,flip in zip(segments,min(alternatives.values(),key=sum)):
         oriented=pts[::-1] if flip else pts
+        spans.append(oriented)
         path.extend(oriented[1:] if path else oriented)
     _check(all(_length(b-a)>.01 for a,b in zip(path,path[1:])),"中心线路径包含重复点。")
     _check(not gaps or max(gaps)-min(gaps)<=max(2.,.1*min(gaps)),"不同段的轮廓间距不一致，须确认变径截面。")
-    return path,gaps,radius if len(m["segments"])==1 else None
+    return path,gaps,radius if len(m["segments"])==1 else None,spans
+
+
+def _member_junctions(members,routes):
+    """Find side-view contacts of finite CAD runs with the interior of a measured member."""
+    def measured(segment):
+        return segment["kind"] in ("centerline","paired_contours")
+
+    contacts=[]
+    for i,(segments,spans) in enumerate(routes):
+        # A tail drawn solely between picked points can run past a real junction.
+        # Examine both ends in proposal order, after DXF winding has been resolved.
+        for end,step in (("first",1),("last",-1)):
+            indices=list(range(len(spans)))[::step]
+            source=next((k for k in indices if measured(segments[k])),None)
+            if source is None:
+                continue
+            point=spans[source][0 if step==1 else -1]
+            tail=indices[:indices.index(source)]
+            extra=sum(_length(b-a) for k in tail for a,b in zip(spans[k],spans[k][1:]))
+            for j,(host_segments,host_spans) in enumerate(routes):
+                if j==i:
+                    continue
+                host=members[j]
+                section=max(host["height_mm"],members[i]["height_mm"])
+                if min(_length(point-p) for p in (host_spans[0][0],host_spans[-1][-1]))<=section/2:
+                    continue
+                # Only exact axis contact within CAD join/sampling tolerance is conclusive.
+                # Regions that merely overlap in a side projection need other views.
+                matched=[(k,_dist_to_path(point,span)) for k,span in enumerate(host_spans)
+                         if measured(host_segments[k])]
+                if not matched:
+                    continue
+                k,gap=min(matched,key=lambda match:match[1])
+                if gap>.5:
+                    continue
+                name=members[i]["name"]
+                handles=segments[source]["handles"]
+                host_handles=host_segments[k]["handles"]
+                contact={"member":name,"end_in_proposal_order":end,"at_model_xz_mm":_arr2(point),
+                         "source_handles":handles,"host":host["name"],"host_handles":host_handles,
+                         "axis_gap_mm":round(gap,4),"point_extension_mm":round(extra,4)}
+                contacts.append(contact)
+                _check(extra<=section,
+                       f"{name} 的有限图元 {handles} 已在 {host['name']} 的图元 {host_handles} 中段相接"
+                       f"（侧视轴距 {gap:.2f} mm），随后仅凭选点又延伸 {extra:.2f} mm。"
+                       "可直接在该接点终止路径；若原管仍在延续，请选覆盖延伸段的实际中心线或成对轮廓。")
+    return contacts
 
 
 def _profile(src,member,gaps,previous,notes,local,path):
@@ -424,16 +499,21 @@ def _profile(src,member,gaps,previous,notes,local,path):
         values={k:target[k] for k in ("width_mm","height_mm","wall_mm","stock_od_mm") if k in target}
         values["section_source"]="model_selected_shared_profile"
     if "stock_text" in p:
-        row=src.row(p["stock_text"]);match=_STOCK.search(_plain(row))
-        _check(match,f"{name} 的 stock_text 没有明确的管料外径及壁厚。")
+        row=src.row(p["stock_text"]);label=_plain(row);match=_STOCK.search(label)
+        _check(match,f"{name} 的 stock_text 引用 {row['handle']}（{row['type']}，原文“{label[:96]}”），"
+               "未读到带直径符号的外径和带 T 的壁厚。可在 frame_evidence_cards(family=notes) 核对本管注记；"
+               "没有相应注记可省略 stock，分别用 w、h 引用实测截面尺寸。只有侧视高度时可用 h 和 round=true 暂估，记录宽度和壁厚待核。")
         od,wall=(float(v)*src.scale for v in match.groups())
         _check(0<wall<od/2,"管料壁厚与外径冲突。")
         values.update(width_mm=od,height_mm=od,wall_mm=wall,stock_od_mm=od,section_source="model_selected_stock")
     if "oval_text" in p or "oval_side_height" in p:
         oval_ref=p.get("oval_text",p.get("stock_text"))
         _check(oval_ref and "oval_side_height" in p,"椭圆注记需引用 OVAL 原文并声明与侧视高度对应的轴。")
-        row=src.row(oval_ref);match=_OVAL.search(_plain(row))
-        _check(match,"oval_text 缺少可复核的 OVAL 长短轴标注。")
+        row=src.row(oval_ref);label=_plain(row);match=_OVAL.search(label)
+        _check(match,f"{name} 的 oval_text 引用 {row['handle']}（{row['type']}，原文“{label[:96]}”），"
+               "缺少明确的 OVAL 标注。两轴尺寸仍须核对外轮廓；短格式可去掉 :oval1/:oval2，"
+               "分别用 w、h 引用对应尺寸。若为料径后的括号尺寸，可用原注句柄.extent1 / .extent2，"
+               "按侧视轮廓判定两轴方向；stock 只用于原料外径和壁厚。")
         h,w=(float(v)*src.scale for v in match.groups())
         if p["oval_side_height"]=="second":
             w,h=h,w
@@ -446,6 +526,10 @@ def _profile(src,member,gaps,previous,notes,local,path):
                 _check(prev is None or abs(value-prev)<=max(.1,.03*value),f"{name} 的 {key} 图证互相冲突。")
             values[key+"_mm"]=value
             values["section_source"]="model_selected_dimension"
+    width_ref=p.get("width_ref",{})
+    height_ref=p.get("height_ref",{})
+    _check(width_ref!=height_ref or width_ref.get("measure") not in ("extent1","extent2"),
+           f"{name} 在两个方向重复使用了同一成品轴。请分别引用 extent1、extent2，并核对侧视方向。")
     if gaps:
         height=sum(gaps)/len(gaps)
         if "height_mm" in values:
@@ -465,6 +549,29 @@ def _profile(src,member,gaps,previous,notes,local,path):
     _check(0<2*values.get("wall_mm",.001)<min(values["width_mm"],values["height_mm"]),f"{name} 壁厚与实测截面不一致。")
     if "wall_mm" not in values:
         pending.append(f"{name} 的壁厚未提供独立图证，需要确认。")
+        notes.append(pending[-1])
+    # The diameter of a blank is not an independent measurement of a formed section.
+    od=values.get("stock_od_mm")
+    if od and "stock_text" in p and "oval_side_height" not in p:
+        for axis,other,label in (("width","height","横向宽度"),("height","width","侧视高度")):
+            ref=p.get(axis+"_ref",{})
+            if axis=="height" and gaps:
+                continue
+            if (not ref or ref.get("measure")=="stock_od") and abs(values[other+"_mm"]-od)>max(.5,.03*od):
+                values.setdefault("unverified_finished_axes",[]).append(axis)
+                pending.append(f"{name} 的成形截面{label}暂用料管外径 {values[axis+'_mm']:g} mm；另一方向的截面尺寸"
+                               f"为 {values[other+'_mm']:g} mm。请核对截面图、正交视图或成形尺寸标注。")
+                notes.append(pending[-1])
+        stock_row=src.row(p["stock_text"])
+        pairs=section_extent_pairs(_plain(stock_row))
+        if len(pairs)==1 and not (width_ref or height_ref or gaps):
+            handle=stock_row["handle"]
+            pending.append(f"{name} 的原料注记还有截面尺寸 {pairs[0][0]:g} × {pairs[0][1]:g}；"
+                           f"现取料管外径暂估。请结合侧视轮廓为 w、h 分别指定 {handle}.extent1、{handle}.extent2。")
+            notes.append(pending[-1])
+    if any(ref.get("measure") in ("extent1","extent2") and not _OVAL.search(_plain(src.row(ref)))
+           for ref in (width_ref,height_ref)):
+        pending.append(f"{name} 的成对外形尺寸给出了截面范围，实际轮廓形状仍需截面图确认。")
         notes.append(pending[-1])
     # A note attached to a different part of the same side view cannot justify this member's section.
     for key in ("stock_text","oval_text"):
@@ -526,20 +633,84 @@ def _tube_end_checks(path,src,raw,dims,proposal):
     return checks,pending
 
 
-def resolve_model_plan(path,proposal,*,unit_info=None):
+def _check_bb_bore(path,src,ref,origin,diameters):
+    """A circle away from the registered bottom bracket needs a corresponding section rim."""
+    if ref.get("measure")!="diameter":
+        return
+    row=src.row(ref)
+    center=row["center_xy"]
+    def concentric(point,other):
+        return math.dist(point,other)*src.scale<=.05
+    if concentric(center,origin):
+        return
+    from frame_agent_evidence import drawing_snapshot
+    circles=[]
+    for ring in drawing_snapshot(path)[1]:
+        if ring["type"]=="CIRCLE" and (concentric(center,ring["center_xy"]) or concentric(origin,ring["center_xy"])):
+            try:
+                circles.append((ring,2*_radius(ring)*src.scale))
+            except ValueError:
+                continue
+    bore=2*_radius(row)*src.scale
+    design_ods=[v for v in diameters if v is not None and v>bore]
+    if not design_ods:
+        design_ods=[v for ring,v in circles if v>bore and concentric(origin,ring["center_xy"])]
+    rims=[ring for ring,v in circles if concentric(center,ring["center_xy"]) and
+          any(abs(v-od)<=.05 for od in design_ods)]
+    if rims:
+        src.used.update(rim["handle"] for rim in rims)
+        return
+    raise ValueError(f"bb_id 圆 {row['handle']} 的圆心不在五通基准，且其所在截面缺少与五通外径相符的同心外圆。"
+                     "请选用五通本身的内圆或可配准截面的孔径图证，也可引用真实内径标注或沿用用户确认尺寸。")
+
+
+def _revision_conflict(path,revision,ref,row,bounds):
+    """Describe the actual cited mark, without choosing a revision for the model."""
+    def placed(record,occurrence=None):
+        name=record["handle"]+(f"@{occurrence}" if occurrence is not None else "")
+        point=record.get("anchor_xy")
+        if not point:
+            return name
+        x,y=point
+        location=f"({x:g}, {y:g})"
+        if bounds:
+            within=bounds[0]<=x<=bounds[2] and bounds[1]<=y<=bounds[3]
+            location+="，在所选侧视窗口"+("内" if within else "外")
+        return f"{name} [{location}]"
+
+    at=placed(row,ref.get("occurrence") if isinstance(ref,dict) else None)
+    excerpt=_plain(row).strip()[:180] or "无可读文字"
+    message=f"所选版次与引用的图签不符。revision 提交“{revision[:180]}”，revision_text 引用 {at}（{row['type']}），原文“{excerpt}”。"
+    # Only an exact text match can be listed as a possible mark elsewhere.
+    # Its location does not prove that it belongs to the chosen side view.
+    if len(revision)<=48:
+        from frame_agent_evidence import drawing_snapshot
+        exact=[placed(r,r["occurrence"]) for r in drawing_snapshot(path)[1]
+               if r["type"] in ("TEXT","MTEXT","ATTRIB","ATTDEF")
+               and _plain(r).strip().casefold()==revision.casefold()][:4]
+        if exact:
+            message+=" 本图另有与提交文字完全相同的标记："+"；".join(exact)+"。请复核各自所属视图。"
+    return message+" revision 请逐字摘取适用图签或修订标记中的版次文字；把改版原因、尺寸推断和选图依据写入 topology_reasoning。"
+
+
+def resolve_model_plan(path,proposal,*,unit_info=None,bb_outer_mm=None):
     """Independently remeasure all references supplied by the model; no automatic layout is consulted."""
     _schema(proposal,AGENT_TOOL_SCHEMA,"proposal")
     _check(proposal["topology_reasoning"].strip(),"topology_reasoning 需要说明模型从图中判断的车架结构。")
     src=_Sources(path,proposal,unit_info or drawing_unit_info(path))
     if "revision" in proposal or "revision_text" in proposal:
         _check("revision" in proposal and "revision_text" in proposal,"版次需要同时提交 revision 和原图标记 revision_text。")
-        _check(proposal["revision"].casefold() in _plain(src.row(proposal["revision_text"])).casefold(),
-               "所选版次与引用的图签不符。")
+        ref=proposal["revision_text"]
+        row=src.row(ref)
+        if proposal["revision"].casefold() not in _plain(row).casefold():
+            raise ValueError(_revision_conflict(path,proposal["revision"],ref,row,src.bounds))
     raw={k:src.in_view(src.point(ref)) for k,ref in proposal["landmarks"].items()}
     origin=raw["bb"]
     sign=1 if raw["head_bottom"][0]>origin[0] else -1
     def local(p):
         return (p-origin)*np.array([sign,1.])*src.scale
+    witness=RouteWitness(path,src,origin,sign)
+    section_check=SectionAxisCheck(path,src)
     lm={k:local(v) for k,v in raw.items()}
     _check(lm["rear_axle"][0]<0<lm["head_bottom"][0] and lm["seat_top"][1]>lm["seat_bottom"][1]>=-.5
            and lm["head_top"][1]>lm["head_bottom"][1],"基准点在侧视图中的相对位置不一致，请检查五通、后轴、头管、座管位置。")
@@ -558,6 +729,8 @@ def resolve_model_plan(path,proposal,*,unit_info=None):
             errors.append(f"{_dimension_source(key,ref)}：{error} {instruction}")
     if errors:
         raise ValueError("\n".join(errors))
+    if "bb_id" in dim_refs:
+        _check_bb_bore(path,src,dim_refs["bb_id"],origin,[dims.get("bb_od"),bb_outer_mm])
     dims.update(head_length=_length(lm["head_top"]-lm["head_bottom"]),seat_length=_length(lm["seat_top"]-lm["seat_bottom"]),
                 seat_axis_from_bb=_length(lm["seat_top"]))
     _check(dims["head_od"]>dims["head_id"],
@@ -572,7 +745,20 @@ def resolve_model_plan(path,proposal,*,unit_info=None):
     for key in ("head_id","head_od"):
         ref=dim_refs[key]
         if ref["measure"] in ("head_inner","head_outer"):
-            row=src.row(ref);axial=_HEAD.search(_plain(row))[3]
+            row=src.row(ref);label=_plain(row)
+            match=_HEAD.search(label)
+            if not match:
+                match=dimensioned_diameter_tuple(row,label)
+                # The same axial length elsewhere on a sheet cannot register a diameter label.
+                vector=raw["head_top"]-raw["head_bottom"]
+                unit=vector/_length(vector)
+                ends=[np.asarray(p)-raw["head_bottom"] for p in row["extension_points_xy"]]
+                stations=sorted(float(p@unit)*src.scale for p in ends)
+                lateral=max(abs(_cross(p,unit))*src.scale for p in ends)
+                tol=max(.5,dims["head_length"]*.01)
+                _check(max(abs(stations[0]),abs(stations[1]-dims["head_length"]))<=tol and lateral<=dims["head_od"]/2+tol,
+                       f"{_dimension_source(key,ref)}：单直径符号的复合标注，其两条尺寸界线须分别定位到所选头管的两个端面。")
+            axial=match[3]
             stated=float(axial)*src.scale if axial!="<>" else None
             if axial=="<>":
                 pts=row.get("extension_points_xy",[])
@@ -581,12 +767,13 @@ def resolve_model_plan(path,proposal,*,unit_info=None):
             if stated is not None:
                 _check(abs(stated-dims["head_length"])<max(1.,.025*stated),f"{_dimension_source(key,ref)}：头管标注长度 {stated:g} mm 与所选两端点距离 {dims['head_length']:g} mm 不一致。")
     end_checks,end_notes=_tube_end_checks(path,src,raw,dims,proposal)
-    notes=proposal["uncertainties"]+end_notes;pending=notes.copy();previous={};members=[];profiles=[]
+    notes=proposal["uncertainties"]+end_notes;pending=notes.copy();previous={};members=[];profiles=[];routes=[]
     for m in proposal["members"]:
         name=m["name"];role=m["role"]
         _check(name not in previous,"构件名称重复。")
         allowed={"main":("top","down","curved"),"brace":("brace",),"chainstay":("chainstay",),"seatstay":("seatstay",)}
-        pts,gaps,radius=_assemble_path(src,m,local)
+        pts,gaps,radius,spans=_assemble_path(src,m,local)
+        witness.check(m,spans)
         section=m["section"]
         if section=="curved" and role in ("seatstay","chainstay","brace") and len(pts)>2:
             # "curved" describes the measured route. Paired or single construction
@@ -596,6 +783,12 @@ def resolve_model_plan(path,proposal,*,unit_info=None):
         _check(section in allowed[role],
                f"{name} 的角色 {role} 可配 section={'/'.join(allowed[role])}。弯曲几何用 segments 表达。")
         values,needs=_profile(src,m,gaps,previous,notes,local,pts)
+        axis_check=section_check.check(m,values["width_mm"],values["height_mm"])
+        if axis_check:
+            values["section_orientation_check"]=axis_check
+            if axis_check["status"]=="review" and not gaps:
+                note=f"{name} 的成形截面方向缺少一致的多站双壁佐证，保留模型所选宽高，待核对截面方向。"
+                notes.append(note);needs.append(note)
         pending.extend(needs)
         w=values["width_mm"];h=values["height_mm"]
         _check(sum(_length(b-a) for a,b in zip(pts,pts[1:]))>min(w,h)*.8,
@@ -621,33 +814,63 @@ def resolve_model_plan(path,proposal,*,unit_info=None):
         if "shared_with" in m["profile"]:
             handles+=previous[m["profile"]["shared_with"]]["handles"]
         output={"name":name,"role":role,"section":section,"path":[_arr2(p) for p in pts],
-                **values,"handles":list(dict.fromkeys(handles)),"interpretation":m["interpretation"]}
+                **values,"handles":list(dict.fromkeys(handles)),"interpretation":m["interpretation"],
+                "profile_evidence":m["profile"]}
+        if (role in ("main","brace") and len(spans)>1 and any(len(span)>2 for span in spans)
+                and all(s["kind"] in ("centerline","paired_contours") for s in m["segments"])):
+            # The model chose these entities and their order. Preserve where each
+            # source line/arc ends even though the shared display path is sampled.
+            last=0
+            output["source_path_segments"]=[]
+            for span in spans:
+                last+=len(span)-1
+                output["source_path_segments"].append({"kind":"line" if len(span)==2 else "arc",
+                                                       "last_station":last})
         if radius is not None:
             output.update(curve="circular_arc",radius_mm=round(radius,6))
         members.append(output);previous[name]=output
         profiles.append((pts,margin,role))
+        routes.append((m["segments"],spans))
+    junctions=_member_junctions(members,routes)
     _check(any(role=="main" for _,_,role in profiles),"缺少至少一根有图证的主梁。")
-    # Every front tube must reach the structural network at both ends. A short unrelated detail line
-    # inside the side-view bounding box is not a viable tube simply because its handle exists.
+    # A physical tube can terminate at a drawn end face. A hinged assembly may
+    # legitimately have two such terminations and an open space between them.
+    from frame_member_readback import FinishedTubeEnds
+    end_reader=FinishedTubeEnds(path,src.bounds)
+    finished_ends=[]
+    def paper(p):
+        return origin+p*np.array([sign,1.])/src.scale
     supports=[[lm["head_bottom"],lm["head_top"]],[lm["seat_bottom"],lm["seat_top"]],[lm["bb"],lm["bb"]]]
     for i,(pts,margin,role) in enumerate(profiles):
         if role=="seatstay" and _dist_to_path(pts[0],supports[1])>margin*2:
-            # Twin upper stays may extend past the seat tube to a front tube.
-            # Verify an actual section-sized junction against a selected main axis.
+            # A split-seat frame can carry both upper stays on a separate strut.
+            # The submitted finite support path and both sections bound this side-view check.
             joined=any(_dist_to_path(pts[0],axis)<=(members[j]["height_mm"]+members[i]["height_mm"])/2
-                       for j,(axis,_,other_role) in enumerate(profiles) if other_role=="main")
-            _check(joined,f"{members[i]['name']} 的前端未接到座管或已选主梁。")
+                       for j,(axis,_,other_role) in enumerate(profiles) if other_role in ("main","brace"))
+            _check(joined,f"{members[i]['name']} 的前端未接到座管、已选主梁或撑杆的侧视截面。"
+                          "请核对该处实际宿主的有限轴线、两侧管壁或端面，保留原图的真实终点。")
         if role not in ("main","brace"):
             continue
         paths=supports+[other for j,(other,_,_) in enumerate(profiles) if i!=j]
-        for endpoint in (pts[0],pts[-1]):
-            _check(min(_dist_to_path(endpoint,p) for p in paths)<=max(8.,margin*1.25),
+        height=members[i]["height_mm"]/src.scale
+        endings=[end_reader.match(paper(pts[k]),paper(pts[t]),height) for k,t in ((0,1),(-1,-2))]
+        if all(end and not end["walls_face_proposed_span"] for end in endings) and all(
+                s["kind"]=="points" for s in proposal["members"][i]["segments"]):
+            faces="、".join(end["cap"] for end in endings)
+            raise ValueError(f"{members[i]['name']} 所连 {faces} 两处端面的管壁均向区间外终止；"
+                             "两点连线不能证明中间存在管体。请删除补连段；如有另一独立零件，"
+                             "应提交该件自身的原图轮廓或轴线，保留真实开口并单独检查装配。")
+        for endpoint,end in zip((pts[0],pts[-1]),endings):
+            finished=bool(end and end["walls_face_proposed_span"])
+            if finished:
+                finished_ends.append(dict(member=members[i]["name"],end_xz_mm=_arr2(endpoint),**end))
+            _check(finished or min(_dist_to_path(endpoint,p) for p in paths)<=max(8.,margin*1.25),
                    f"{members[i]['name']} 的端点无法连接已选车架节点或另一根管。")
     meta={"source_handles":sorted(src.used),"units":src.units,"drawing_unit_to_mm":src.scale,"unit_source":src.unit_source,
           "revision":proposal.get("revision"),"view_bounds":src.bounds,"pending_confirmation":list(dict.fromkeys(pending)),
           "topology_reasoning":proposal["topology_reasoning"]}
     evidence={"plan_source":"model_selected_drawing_entities","landmark_refs":proposal["landmarks"],
-              "tube_end_checks":end_checks,
+              "tube_end_checks":end_checks,"member_junctions":junctions,"finished_member_ends":finished_ends,
               "dimension_refs":proposal["dimensions"],"source_landmarks_xy":{k:_arr2(p) for k,p in raw.items()},**meta}
     return {"origin_drawing_xy":_arr2(origin),"x_sign":sign,"z_sign":1,"drawing_unit_to_mm":src.scale,
             "lateral_axis":"positive_y_rider_left",

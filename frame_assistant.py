@@ -95,6 +95,9 @@ def _diagnostic(message, key):
         return "DeepSeek 拒绝了请求格式，请核对模型名称及其工具调用支持。"
     if re.search(r'\b(500|502|503|504)\b', low):
         return "DeepSeek 服务端暂时未能完成请求，请稍后重试。"
+    missing_module = re.search(r"""\bmodulenotfounderror:\s*no module named ['"]([a-z_][a-z0-9_.]{0,100})['"]""", low)
+    if missing_module and ("frame_mcp.py" in low or ("mcp" in low and "connection closed" in low)):
+        return f"本机车架工具加载失败，缺少 Python 模块 {missing_module[1]}。请核对工作台文件和 FreeCAD 环境。"
     if any(term in low for term in ("enotfound", "eai_again", "getaddrinfo", "connect_error",
                                      "eacces", "econnrefused", "failed to fetch", "fetch failed",
                                      "network error", "socket hang up", "connection error",
@@ -167,15 +170,19 @@ def _stream_events(process, stop, post, key, timeout, receipt, trace=None):
             stage={"cad":"本机 CAD","drawing_tool":"本机图纸工具","provider":"DeepSeek 模型流"}[phase]
             raise RuntimeError(f"等待{stage}超时，连续 {limit:g} 秒未收到进度。")
     def report_build():
-        for tag, file in (("built",receipt),("verified",receipt.with_name("verified.json"))):
+        changed=[]
+        for tag, file in (("workflow",receipt.with_name("workflow.json")),("built",receipt),
+                          ("verified",receipt.with_name("verified.json"))):
             try:
                 stamp=file.stat().st_mtime_ns
             except FileNotFoundError:
                 continue
             if stamp!=last_receipts.get(tag):
-                post(tag,json.loads(file.read_bytes()))
-                progress(tag)
-                last_receipts[tag]=stamp
+                changed.append((stamp,tag,file))
+        for stamp,tag,file in sorted(changed,key=lambda item:item[0]):
+            post(tag,json.loads(file.read_bytes()))
+            progress(tag)
+            last_receipts[tag]=stamp
     try:
         while True:
             check_cancel()
@@ -317,13 +324,84 @@ def _harness_attempt(prompt, directory, binding, provider, post, stop, context, 
                         process.kill()
 
 
+def _projection_followup(audit):
+    projection=audit.get("projection_review") or {}
+    markers=[r for r in projection.get("physical_markers",[]) if r["status"] in ("missing","mismatch")]
+    findings=sorted(projection.get("findings",[]),key=lambda row:
+                    row.get("isolated_projection",{}).get("status")=="matched_in_isolation")
+    if markers or findings:
+        locations=[]
+        for row in markers[:4]+findings[:3]:
+            loc=row.get("location_xz_mm")
+            if not loc: continue
+            refs=row.get("handles") or [ref["handle"] for ref in row.get("source_refs",[]) if ref.get("handle")]
+            label=row.get("label") or {"source_only":"原图实线待复核","model_only":"STEP 多出的投影边待复核"}.get(row.get("direction"),"投影待复核")
+            locations.append(f"{label} {row['id']}（X {loc[0]:g}、Z {loc[1]:g} mm，"
+                             f"{'、'.join(refs[:4] or row.get('parts',[])[:3]) or '已配准侧视'}）")
+        if locations:
+            return ("请沿本图回投差异定位原图和 STEP："+"；".join(locations)+"。"
+                    "用 inspect_frame_details(family=projection) 分页查看图元与实测。先处理实体复测确认的缺项。若 isolated_projection 列出完整重合的零件，先核对遮挡；其余线段再查变截面、简化画法和视图归属。"
+                    "有图证的修订后重新构建、verify_frame 并复查原站位。缺少关键尺寸或视向时，写明该处未决依据。")
+    return None
+
+
 def _detail_followup(answer,receipts):
+    original=_engineering_followup(answer,receipts)
+    projection=_projection_followup(receipts.get("verified",{}).get("detail_audit",{}))
+    if projection and original:
+        return projection+"\n"+original
+    return projection or original
+
+
+def _engineering_followup(answer,receipts):
+    work = receipts.get("workflow")
+    if work and "built" not in receipts and "verified" not in receipts:
+        pending = work.get("pending_ids", [])
+        operations=work.get("operations_to_review") or []
+        geometry=("先按当前方法页核对 "+ "、".join(r["topic"] for r in operations)
+                  +"，把有依据的 proposal 实际提交给 submit_frame_plan(base_plan_sha256=current)，字段为 "
+                  +"、".join(r["field"] for r in operations)+"。") if operations else ""
+        ids = "、".join(str(uid) for uid in pending[:8])
+        count = work.get("counts",{}).get("pending",len(pending))
+        return (f"本图已保存主体和工作单，尚无 STEP。待核 {count} 项。"
+                +geometry+ (f"图证清单从 {ids} 开始，" if ids else "")
+                + "沿用当前方案和已保存的审阅记录，完成可定位的构件。原图确实缺尺寸或安装位置时，"
+                  "用 build_scope=partial 提交带未决清单的模型，保留未审近似，随后实际调用 verify_frame。")
     if "built" in receipts and "verified" not in receipts:
         return "本轮已构建。请对当前 STEP 调用 verify_frame，按返回的图纸细节对照检查现有成果。"
     if "verified" in receipts:
         verification=receipts["verified"]
-        discrepancies=[c for c in verification.get("detail_audit",{}).get("checks",[])
+        audit=verification.get("detail_audit",{})
+        undecided=[r for r in audit.get("method_review",{}).get("items",[]) if r.get("status")=="needs_review"]
+        if undecided:
+            topics="、".join(dict.fromkeys(r["topic"] for r in undecided))
+            hints=" ".join(dict.fromkeys(r["review_hint"] for r in undecided if r.get("review_hint")))
+            return ("STEP 已回读，原图还有方法候选未给出去向。请用 inspect_frame_details(family='methods',topic=对应题目)"
+                    f" 核对 {topics}，依方法页所列的工具、字段提交选择并重建。成形板在 formed_plate_choices 记录站位取舍；"
+                    "其余暂缓项在 method_decisions 记 candidate_id 和图上冲突的原因。"
+                    "同时复查已有几何的超差和未经审阅的其他图证，再报告当前 STEP 的实测结果。"+hints)
+        discrepancies=[c for c in audit.get("checks",[])
                        if c.get("status") in ("missing","mismatch")]
+        coverage=audit.get("source_coverage") or {}
+        source_rows=coverage.get("items",[])
+        pending=[row["id"] for row in source_rows if row.get("status")=="unreviewed" and row.get("id")]
+        unreviewed=coverage.get("counts",{}).get("unreviewed",len(pending))
+        inner_rings=[]
+        for row in source_rows:
+            hint=row.get("retry_hint") or {}
+            if hint.get("code")=="missing_source_holes":
+                handles=[str(h) for group in hint.get("missing_inner_handles",[]) for h in group]
+                inner_rings.append(f"{row['id']} → {hint['target']}（{', '.join(handles[:12])}）")
+        if unreviewed or inner_rings:
+            ids="、".join(pending[:8])
+            check_ids="、".join(str(c.get("id") or c.get("label")) for c in discrepancies[:8])
+            return ((f"STEP 已回读，原图还有 {unreviewed} 项工程证据未经审阅。" if unreviewed else "STEP 已回读。")
+                    +(f"本页包括 {ids}。" if ids else "")
+                    +("已建轮廓在原图有尚未引用的内环："+"、".join(inner_rings[:6])+"。请查明其代表贯孔、其他加工或投影线。"
+                      "能确认为贯孔时修订该件的 holes 后重新构建。" if inner_rings else "")
+                    +(f"同时核对 STEP 检查 {check_ids}。" if check_ids else "")
+                    +"请用 inspect_frame_details 的 coverage 分页核对，按图补建可定位的几何，在 build_frame 的 evidence_review 记录各项去向，再回读。"
+                     "已说明缺少位置或尺寸的项可保留，报告具体缺少的证据。")
         if discrepancies or verification.get("feature_review"):
             items="、".join(str(c.get("id") or c.get("label")) for c in discrepancies[:12])
             return ("请核对上一轮 STEP 反查中的漏建、超差和未说明的附件取舍。"
@@ -334,6 +412,18 @@ def _detail_followup(answer,receipts):
           not re.search(r"[？?]|请.{0,4}(?:确认|提供|补充|上传)|无法|缺少",answer)):
         return "请实际执行上一轮承诺的读图、提交、建模与回读步骤。若源图有不可解歧义，请指出具体位置和缺少的证据。"
     return None
+
+
+def remember_receipt(receipts, kind, value):
+    if kind=="workflow":
+        for tag in ("built","verified"):
+            existing=receipts.get(tag)
+            if existing and value.get("plan_sha256") and value["plan_sha256"]!=existing.get("plan_sha256"):
+                receipts.pop(tag)
+    if kind=="built":
+        receipts.pop("workflow",None)
+        receipts.pop("verified",None)
+    receipts[kind]=value
 
 
 def harness_turn(prompt, directory, binding, settings, key, post, stop, *, context):
@@ -347,23 +437,21 @@ def harness_turn(prompt, directory, binding, settings, key, post, stop, *, conte
             if binding and value!=binding:
                 raise RuntimeError("官方 Harness 未恢复指定会话，已停止本次请求。")
             binding=value
-        elif kind in ("built","verified"):
-            received[kind]=value
-            if kind=="built":
-                received.pop("verified",None)
+        elif kind in ("workflow","built","verified"):
+            remember_receipt(received,kind,value)
         post(kind,value)
 
     repairs=0
-    detail_continued=False
+    detail_requests=set()
     malformed_resume=0
     while True:
         try:
             answer=_harness_attempt(prompt,directory,binding,provider,observe,stop,context,malformed_resume)
-            if (not detail_continued and binding and context.get("detail_workflow")=="build_and_audit"
+            if (len(detail_requests)<3 and binding and context.get("detail_workflow")=="build_and_audit"
                     and agent_led_context(context) and not stop.is_set()):
                 next_request=_detail_followup(answer,received)
-                if next_request:
-                    detail_continued=True
+                if next_request and next_request not in detail_requests:
+                    detail_requests.add(next_request)
                     malformed_resume=0
                     prompt=next_request
                     post("progress","正在原会话复核建模和原图细节…")

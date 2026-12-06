@@ -1,5 +1,6 @@
 """Match formed plates and brake bridges between a rear elevation and its rotated views."""
 import math
+import re
 from collections import defaultdict
 from itertools import combinations
 
@@ -56,15 +57,29 @@ def _registered_views(dims,raw,side,sections):
         n=_unit(_sub(a,b)); l=(-n[1],n[0])
         v={'origin':_mid(a,b),'n':n,'l':l,'scope':d['scope'],'gap':gap}
         # Both plate boundaries on BOTH sides must agree with the gap and the thickness.
-        boundaries={}
+        boundaries=defaultdict(list)
         for g in raw:
-            if g['type']!='LINE' or g['centerline'] or g['scope']!=d['scope']: continue
+            # A dimension can live in model space while each plate is an INSERT.
+            # Register the placed geometry in world coordinates, retaining each
+            # instance address so one block definition cannot stand in for two plates.
+            if g['type']!='LINE' or g['centerline'] or g['scope'][:len(d['scope'])]!=d['scope']: continue
             (x,y),(xx,yy)=(_uv(v,g[k]) for k in ('start_xy','end_xy'))
             if abs(y-yy)>.25 or abs(x-xx)<2*gauge or min(x,xx)>.4 or max(x,xx)<-.4:continue
             for which in (-1,1):
                 for offset in (0,gauge):
-                    if abs(y-which*(gap/2+offset))<.3:boundaries[which,offset]=g['handle']
+                    if abs(y-which*(gap/2+offset))<.3:boundaries[which,offset].append(g)
         if len(boundaries)!=4:continue
+        registration=[]
+        for which in (-1,1):
+            inner=boundaries[which,0]; outer=boundaries[which,gauge]
+            scopes={edge['scope'] for edge in inner} & {edge['scope'] for edge in outer}
+            if len(scopes)!=1: break
+            scope=scopes.pop()
+            registration.extend(entry[0] for entry in scope)
+            registration.extend(next(e['handle'] for e in edges if e['scope']==scope) for edges in (inner,outer))
+        else:
+            v['handles']=list(dict.fromkeys([d['handle'],*registration]))
+        if 'handles' not in v: continue
         scores=[]
         for role,path in roles.items():
             # Auxiliary axes can be oblique to the page. Use the rear portion of the tube
@@ -78,7 +93,7 @@ def _registered_views(dims,raw,side,sections):
         scores.sort(reverse=True)
         if scores[0][0]<.94 or (len(scores)>1 and scores[0][0]-scores[1][0]<.025):continue
         _,role,direction,path=scores[0];v['l']=tuple(direction*x for x in l)
-        v.update(role=role,path=path,handles=[d['handle'],*boundaries.values()]);yield v
+        v.update(role=role,path=path);yield v
 
 
 def _side_skin(view,limits,groups,top,member_height):
@@ -194,7 +209,128 @@ def _pressed_geometry(view,wires,group,skin,normal,tangent,mid,thick,project,sid
     return ribs,sorted(bends,key=lambda b:b['side'])
 
 
-def _plates(view,groups,top,side,sections):
+def _press_capsules(view,wires,group):
+    """Accept an obround only when both straight walls meet both circular tangencies."""
+    edges={g['handle']:g for g in group if not g.get('annotation_edge') and not g['centerline']}
+    result=[]
+    for _,_,handles in wires:
+        if len(handles)!=4 or not all(h in edges for h in handles):
+            continue
+        arcs=[edges[h] for h in handles if edges[h]['type']=='ARC']
+        walls=[edges[h] for h in handles if edges[h]['type']=='LINE']
+        if len(arcs)!=2 or len(walls)!=2 or any(abs(g['sweep_rad']-math.pi)>.01 for g in arcs):
+            continue
+        ends=[g['center_xy'] for g in arcs]
+        (u,y),(v,z)=(_uv(view,p) for p in ends)
+        r=_circle_radius(arcs[0])
+        if abs(_circle_radius(arcs[1])-r)>.05 or abs(u-v)>.15 or abs(y+z)>.4 or abs(y-z)<=2*r:
+            continue
+        station=(u+v)/2
+        transverse=sorted((y,z))
+        longitudinal=[]
+        for wall in walls:
+            coords=sorted((_uv(view,wall[k]) for k in ('start_xy','end_xy')),key=lambda p:p[1])
+            if abs(coords[0][0]-coords[1][0])>.1 or max(abs(p[1]-q) for p,q in zip(coords,transverse))>.1:
+                break
+            longitudinal.append(sum(p[0] for p in coords)/2)
+        if len(longitudinal)==2 and max(abs(p-q) for p,q in zip(sorted(longitudinal),(station-r,station+r)))<=.1:
+            result.append(dict(station=station,ends=ends,width=2*r,handles=handles,transverse=transverse))
+    return sorted(result,key=lambda c:c['station'])
+
+
+def _pressed_sections(view,skin,normal,tangent,mid,thick,width,limits):
+    visible=[g for g in skin if not g.get('annotation_edge') and not g['centerline']]
+    def level(p):return _dot(_sub(p,mid),normal)
+    def coord(p):return _dot(_sub(p,mid),tangent)
+    sections=[]
+    for arc in visible:
+        if arc['type']!='ARC':
+            continue
+        a,b=arc['start_xy'],arc['end_xy']
+        chord=sorted((coord(a),coord(b)))
+        foot=_mid(a,b)
+        station=_uv(view,foot)[0]
+        if not limits[0]<station<limits[1] or abs(level(a)-level(b))>.12 or abs(chord[1]-chord[0]-width)>.15:
+            continue
+        skin_level=level(foot)
+        rise=level(_at(arc,.5))-skin_level
+        if abs(abs(skin_level)-thick/2)>.18 or rise*skin_level<=0 or not .15<abs(rise)<width/2:
+            continue
+        # A slot cuts the opposite wall. Require intact material covering the full
+        # chord, even if its outline was split into several consecutive segments.
+        backing=[]
+        cut_wall=False
+        for g in visible:
+            if g['type']!='LINE':
+                continue
+            p,q=g['start_xy'],g['end_xy']
+            depths=sorted((level(p),level(q)))
+            if (max(abs(depths[0]+thick/2),abs(depths[1]-thick/2))<.15 and
+                    abs(coord(p)-coord(q))<.15 and min(abs(coord(p)-end) for end in chord)<.2):
+                cut_wall=True
+            if max(abs(level(k)+skin_level) for k in (p,q))<=.15:
+                start,end=sorted((coord(p),coord(q)))
+                if start<chord[1] and end>chord[0]:
+                    backing.append((start,end,g['handle']))
+        cursor=chord[0];witnesses=[]
+        for start,end,handle in sorted(backing):
+            if start>cursor+.10:break
+            if end>cursor:
+                cursor=end;witnesses.append(handle)
+        intact=not cut_wall and bool(witnesses) and cursor>=chord[1]-.1
+        sections.append(dict(station=station,side=1 if rise>0 else -1,rise=abs(rise),intact=intact,
+                             radius=_circle_radius(arc),handles=[arc['handle'],*witnesses]))
+    return sorted(sections,key=lambda c:c['station'])
+
+
+def _paired_press_candidates(view,wires,group,skin,normal,tangent,mid,thick,project,limits,strict_ribs,texts=()):
+    """Surface an explicitly selectable station where two complete projections disagree."""
+    if len({g.get('scope',()) for g in skin})!=1 or len({g.get('scope',()) for g in group})!=1:
+        return []
+    rims=_press_capsules(view,wires,group)
+    if len(rims)!=2 or abs(rims[0]['width']-rims[1]['width'])>.1 or _dot(view['l'],tangent)<.995:
+        return []
+    width=rims[0]['width']
+    sections=_pressed_sections(view,skin,normal,tangent,mid,thick,width,limits)
+    if len(sections)!=2 or not all(c['intact'] for c in sections):
+        return []
+    a,b=sections
+    if a['side']!=b['side'] or abs(a['rise']-b['rise'])>.12 or abs(a['radius']-b['radius'])>.15:
+        return []
+    pairs=list(zip(rims,sections))
+    offsets=[c['station']-r['station'] for r,c in pairs]
+    pitch=min(b['station']-a['station'],rims[1]['station']-rims[0]['station'])
+    # At most half a chord and one eighth of the observed pitch. Neighbouring
+    # chords must not overlap and one assignment must already pass the strict test.
+    if pitch<=width or max(map(abs,offsets))>min(width/2,pitch/8):
+        return []
+    anchored=[i for i,(rim,crown) in enumerate(pairs) if any(set(rim['handles']+[crown['handles'][0]])<=set(r['handles']) for r in strict_ribs)]
+    if len(anchored)!=1:
+        return []
+    fixed=anchored[0];i=1-fixed
+    rim,crown=pairs[i]
+    if abs(offsets[i])<=.35:
+        return []
+    for content,point,_ in texts:
+        if re.search(r'通槽|通孔|長圓孔|长圆孔|貫通|贯通|穿透|THR(?:U|OUGH)|OBROUND\s+HOLE',content,re.I):
+            u,y=_uv(view,point)
+            if any(abs(u-r['station'])<=width and r['transverse'][0]-width<=y<=r['transverse'][1]+width for r in rims):
+                return []
+    anchor_rim,anchor_crown=pairs[fixed]
+    witnesses=list(dict.fromkeys([*rim['handles'],*crown['handles'],*anchor_rim['handles'],*anchor_crown['handles']]))
+    def option(offset):
+        ends=[project(tuple(p[j]+offset*view['l'][j] for j in (0,1))) for p in rim['ends']]
+        return dict(ends_xyz=ends,width_mm=round(rim['width'],5),radius_mm=round(crown['radius'],6),
+                    rise_mm=round(crown['rise'],6),side=crown['side'],handles=list(dict.fromkeys([*rim['handles'],*crown['handles']])))
+    return [dict(id='rib-'+min(rim['handles']),kind='press_rib',
+                 drawing_station_mm=round(rim['station'],5),side_station_mm=round(crown['station'],5),
+                 station_delta_mm=round(offsets[i],5),handles=witnesses,
+                 anchor_handles=list(dict.fromkeys([*anchor_rim['handles'],*anchor_crown['handles']])),
+                 options={'developed':option(0),'section':option(offsets[i])},
+                 reason='两个展开闭环与同侧的两个剖面凸冠逐一对应，凸冠下方有连续板皮，一处已按站位锚定。另一处两视图存在站位差，需要选择采用哪张图。')]
+
+
+def _plates(view,groups,top,side,sections,texts=()):
     bb=side['origin_drawing_xy'];sign=side.get('x_sign',1); gap=view['gap']; role=view['role']
     member=next(m for m in side['members'] if m['role']==role)
     mat=sections['sections'].get(role,{})
@@ -245,6 +381,10 @@ def _plates(view,groups,top,side,sections):
                  outline_xyz=[project(p) for p in outer],outline_edges=[{k:project(p) for k,p in edge.items()} for edge in edges],
                  holes=[dict(center_xyz=project(g['center_xy']),diameter_mm=round(2*_circle_radius(g),4)) for g in circles],
                  handles=list(dict.fromkeys(handles)),assumptions=assumptions,
+                   evidence_handles={'view_registration':list(dict.fromkeys(view['handles'])),
+                                     'plate_outline':[scope[-1][0],*hs],
+                                     'plate_skin_spacing':list(dict.fromkeys(skin_handles)),
+                                     'plate_holes':[g['handle'] for g in circles]},
                  method='辅助展开图左右对称的封闭板轮廓，与侧视中同一投影范围的双层板边配准；按两板边法向间距构建。')
         if notch:out['notch_diameter_mm']=round(2*_circle_radius(notch[1]),4)
         if datum:
@@ -252,8 +392,13 @@ def _plates(view,groups,top,side,sections):
             out['notch_datum']=datum;out['method']+=' '+datum['method'];out['assumptions'].append(
                 f"单用纸面站位与座管轴的局部配准相差 {datum['side_station_offset_mm']:.2f} mm，采用同心端圆定位，焊点位置需核对。")
         if role=='chainstay' and skin_handles[0] in {sc[-1][0] for sc in groups}:
-            skin_rows=next(rows for sc,rows in groups.items() if sc[-1][0]==skin_handles[0])
+            placements=[rows for sc,rows in groups.items() if sc[-1][0]==skin_handles[0]]
+            skin_rows=placements[0]
             ribs,bends=_pressed_geometry(view,wires[1:],gs,skin_rows,norm,t,mid,thick,project,side,(lo,hi))
+            if len(placements)==1:
+                candidates=_paired_press_candidates(view,wires[1:],gs,skin_rows,norm,t,mid,thick,project,(lo,hi),ribs,texts)
+                if candidates:
+                    out['forming_candidates']=candidates
             if ribs or bends:
                 out.update(press_ribs=ribs,edge_bends=bends)
                 out['handles']=list(dict.fromkeys([*out['handles'],*(h for item in ribs+bends for h in item['handles'])]))
@@ -265,7 +410,7 @@ def infer_joint_details(path,side,sections,unit_info=None):
     bridges=list(sections.get('bridges',[]))
     result={'bridges':bridges,'unresolved':[],'transverse_paths':{}}
     if not side.get('origin_drawing_xy') or not side.get('members'):return result
-    dims,_,raw=_read_annotations(path,unit_info)
+    dims,texts,raw=_read_annotations(path,unit_info)
     groups=defaultdict(list);top=[]
     for g in raw:
         if g['scope']:groups[g['scope']].append(g)
@@ -273,13 +418,17 @@ def infer_joint_details(path,side,sections,unit_info=None):
     bb=side['origin_drawing_xy'];sign=side.get('x_sign',1)
     axle=(bb[0]+sign*side['landmarks']['rear_axle'][0],bb[1]+side['landmarks']['rear_axle'][1])
     for v in _registered_views(dims,raw,side,sections):
+        # Either pair of stays can have its own dimensioned unfolded view.
+        # Registration already requires the four opposing dropout faces;
+        # the lateral stations additionally need matching left/right axes.
+        measured=_measured_stay(v,raw)
+        if measured:
+            result['transverse_paths'][v['role']]=measured
         if v['role']=='seatstay':
-            measured=_measured_stay(v,raw)
-            if measured:result['transverse_paths']['seatstay']=measured
             bridge=_brake_bridge(v,raw,v['path'][0],v['path'][-1],axle,bb,sign)
             if bridge and not any(b.get('type')==bridge['type'] and math.dist(b['center_xz'],bridge['center_xz'])<.3 for b in bridges):
                 bridge['handles']=list(dict.fromkeys([*v['handles'],*bridge['handles']]))
                 bridges.append(bridge)
-        for plate in _plates(v,groups,top,side,sections):
+        for plate in _plates(v,groups,top,side,sections,texts):
             if not any(b['type']==plate['type'] and math.dist(b['center_xz'],plate['center_xz'])<.3 for b in bridges):bridges.append(plate)
     return result

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -129,6 +130,26 @@ def _looks_like_dxf(path):
     return b"SECTION" in first and tail.rstrip().endswith(b"EOF")
 
 
+def _ascii_from_binary(source, destination):
+    # Re-encode the tag stream, preserving handles, block records and dimension
+    # witnesses; rebuilding a document could regenerate proprietary entities.
+    bundle=str(Path(__file__).resolve().parent / "desktop" / "ezdxf-1.4.4.zip")
+    if bundle not in sys.path:
+        sys.path.insert(0,bundle)
+    from ezdxf.lldxf.tagger import binary_tags_loader
+    from ezdxf.lldxf.tagwriter import TagWriter
+    from ezdxf.lldxf.validator import binary_dxf_info
+    data=source.read_bytes()
+    info=binary_dxf_info(data)
+    encoding="utf-8" if info.version>="AC1021" else info.encoding
+    with destination.open("w",encoding=encoding,errors="surrogateescape",newline="\n") as stream:
+        writer=TagWriter(stream,dxfversion=info.version)
+        for tag in binary_tags_loader(data):
+            writer.write_tag(tag)
+    if not _looks_like_dxf(destination):
+        raise ValueError("二进制 DXF 未能转换为完整的工作副本。")
+
+
 def convert_drawing(source, destination):
     """Convert a single DWG/DXF atomically. Return the converter name."""
     src, dst = Path(source).resolve(strict=True), Path(destination).resolve()
@@ -145,9 +166,14 @@ def convert_drawing(source, destination):
         if kind == ".dxf":
             if not _looks_like_dxf(src):
                 raise ValueError("DXF 文件缺少有效的文件头或结束标志。")
-            shutil.copyfile(src, output)
+            with src.open("rb") as stream:
+                binary=stream.read(22)==b"AutoCAD Binary DXF\r\n\x1a\x00"
+            if binary:
+                _ascii_from_binary(src,output)
+            else:
+                shutil.copyfile(src, output)
             os.replace(output, dst)
-            return "DXF"
+            return "ezdxf (binary to ASCII)" if binary else "DXF"
         errors = []
         for name, exe in _converters():
             candidate = output
@@ -178,6 +204,12 @@ def convert_drawing(source, destination):
                 errors.append(f"{name}: {error}")
             candidate.unlink(missing_ok=True)
     if errors:
+        try:
+            free = shutil.disk_usage(dst.parent).free
+            errors.append(f"DXF 临时转换目标 {dst.anchor or dst.parent} 剩余 {free / (1024**2):.1f} MiB；"
+                          "转换可能需要比输入 DWG 更大的空间。")
+        except OSError:
+            pass
         raise RuntimeError("\n".join(errors))
     raise RuntimeError("未找到 DWG 转换器。可以直接导入 ASCII DXF；使用 DWG 时，可安装 ODA File Converter"
                        "（自定义位置可设置 ODA_FILE_CONVERTER），将 dwg2dxf 加入 PATH，"

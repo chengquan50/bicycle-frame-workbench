@@ -2,17 +2,27 @@
 from bisect import bisect_left
 from collections import Counter, OrderedDict, defaultdict
 from copy import deepcopy
+import hashlib
 import math
 from pathlib import Path
 import re
 from threading import RLock
 
 from frame_drawing_evidence import _display, _number, _xy, query_geometry
+from frame_drawing_guide import POINT_SCHEMA
+from frame_units import CAD_UNITS
 
 
 SURVEY_SCHEMA = {
-    "mode": {"type": "string", "enum": ["overview", "annotations", "blocks", "views", "geometry","features"],
-             "description": "overview=spatial grid; features=CAD evidence candidates; annotations=text/dimensions; blocks, views, geometry=source detail."},
+    "mode": {"type": "string", "enum": ["overview", "annotations", "blocks", "views", "geometry","features","dimension_targets","point_relations","trace_outline"],
+             "description": "overview=spatial grid; features=CAD candidates; annotations=text/dimensions; dimension_targets=find edges at a dimension's origins; point_relations=measure differences between referenced WCS points; trace_outline=check selected source curves for closure."},
+    "occurrence": {"type":"integer","minimum":0,"description":"dimension_targets: zero-based instance of a repeated dimension handle as shown by annotations."},
+    "tolerance": {"type":"number","exclusiveMinimum":0,"description":"dimension_targets / point_relations: contact tolerance in drawing units. Default 0.05 mm equivalent, maximum 0.5 mm for recognized units. Otherwise default 0.000001 and maximum 0.5 in native units."},
+    "points":{"type":"array","minItems":2,"maxItems":6,"items":POINT_SCHEMA,
+              "description":"point_relations only. Select 2–6 placed points to check all pairs. Each result reports signed dx, dy, Euclidean distance and whether they coincide in the drawing plane. Give occurrence for repeated handles."},
+    "outline":{"type":"array","minItems":1,"maxItems":32,
+               "items":{"type":"string","pattern":"^[0-9A-Fa-f]{1,32}(@[0-9]+)?$"},
+               "description":"trace_outline only. Select source edges by handle, or handle@occurrence for a placed instance. A polyline reference selects the whole placed polyline."},
     "feature": {"type":"string","enum":["callouts","centerlines","parallel_edges","concentric","paired_edges"],
                 "description":"For features: engineering labels and nearby axes; marked axes; paired parallel edges/arcs with common center path; concentric circles with measured diameters."},
     "format":{"type":"string","enum":["compact","full"],"description":"Compact (default) rounds displayed WCS geometry to at most 0.001 native units; use full for full precision and entity metadata."},
@@ -40,8 +50,9 @@ _snapshot_lock=RLock()
 
 
 def _file_key(path):
-    stat=path.stat()
-    return str(path),stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns,stat.st_ino
+    # An in-place edit can preserve size, file identity and even the last-write timestamp.
+    with path.open("rb") as stream:
+        return str(path), hashlib.file_digest(stream, "sha256").digest()
 
 
 def _snapshot(dxf_path):
@@ -156,6 +167,118 @@ def _near_distance(p, row, near_on):
     return min([geometry,*snap]) if near_on=="either" else geometry
 
 
+def _dimension_contact(point, row, tolerance):
+    """Compare to a finite drawn edge, or to an explicit snap point on that entity."""
+    if "cos_axis_xy" in row:
+        is_closed=row["sweep_rad"]>=math.tau-1e-8
+        anchors=({"center":row["center_xy"]} if is_closed else
+                 {"start":row["start_xy"],"end":row["end_xy"]})
+        edge_relation="curve"
+    else:
+        start,end=row["start_xy"],row["end_xy"]
+        anchors={"start":start,"end":end,"midpoint":[(a+b)/2 for a,b in zip(start,end)]}
+        edge_relation="segment"
+    edge_distance,_=_distance(point,row)
+    snap_distance,snap_name=min((math.dist(point,xy),name) for name,xy in anchors.items())
+    if snap_distance<=tolerance:
+        return snap_name,snap_distance,edge_distance
+    if edge_distance<=tolerance:
+        return edge_relation,edge_distance,edge_distance
+    return None
+
+
+def _dimension_ref(row):
+    return {"handle":row["handle"],"occurrence":row["occurrence"],"type":row["type"],
+            "insert_path":[{"handle":h,"row":r,"column":c} for h,r,c in _edge_scope(row)]}
+
+
+def _extension_targets(point, dimension, rows, tolerance, complete):
+    candidates=[]
+    hull_refs=[]
+    incomplete_reasons=[] if complete else ["source_scan_truncated"]
+    hull_count=0
+    count=examined=0
+    scope=_edge_scope(dimension)
+    for row in rows:
+        if _rect_distance(point,row["bounds_xy"])>tolerance:
+            continue
+        if "start_xy" not in row:
+            if row.get("bounds_kind")=="conservative_control_hull":
+                hull_count+=1
+                if len(hull_refs)<4:
+                    hull_refs.append(_dimension_ref(row))
+            continue
+        # Limit expensive curve-distance work in abnormally dense overlays.
+        if examined>=1024:
+            incomplete_reasons.append("local_edge_limit")
+            break
+        examined+=1
+        match=_dimension_contact(point,row,tolerance)
+        if match is None:
+            continue
+        relation,distance,edge_distance=match
+        count+=1
+        same=_edge_scope(row)==scope
+        rank=(distance,not same,relation in ("segment","curve"),row["handle"],row["occurrence"])
+        if len(candidates)==8 and rank>=candidates[-1][0]:
+            continue
+        entry={**_dimension_ref(row),"placement":"same" if same else "different",
+               "relation":relation,"distance":distance,"edge_distance":edge_distance,
+               "start_xy":row["start_xy"],"end_xy":row["end_xy"],
+               "line_role":_edge_style(row),"linetype":row["effective_linetype"],"layer":row["effective_layer"]}
+        if "cos_axis_xy" in row:
+            entry.update(center_xy=row["center_xy"],sweep_rad=row["sweep_rad"])
+        if "segment_index" in row:
+            entry["segment_index"]=row["segment_index"]
+        candidates.append((rank,entry))
+        candidates.sort(key=lambda item:item[0])
+        del candidates[8:]
+    if hull_count:
+        incomplete_reasons.append("spline_envelope_only")
+    status=("partial" if incomplete_reasons else "no_match" if count==0 else
+            "single_candidate" if count==1 else "ambiguous")
+    result={"xy":point,"status":status,"candidate_count":count,"complete_search":not incomplete_reasons,
+            "candidates":[entry for _,entry in candidates]}
+    if incomplete_reasons:
+        result["incomplete_reasons"]=incomplete_reasons
+    if hull_count:
+        result["untested_curves"]={"count_seen":hull_count,"items":hull_refs,
+                                   "reason":"界点靠近这些样条的控制点包围框。实际曲线距离尚未量得，不能确认接触或排除。"}
+    return result
+
+
+def _dimension_targets(scan, rows, args):
+    allowed={"mode","handles","occurrence","tolerance"}
+    if set(args)-allowed or len(args.get("handles",[]))!=1:
+        raise ValueError("dimension_targets 需传一个 DIMENSION 句柄，只可另传 occurrence、tolerance；先用 annotations 寻找标注。")
+    handle=args["handles"][0].upper()
+    dims=[r for r in rows if r["handle"].upper()==handle and r["type"] in ("DIMENSION","ARC_DIMENSION")]
+    if not dims:
+        raise ValueError("未找到该尺寸句柄；请先用 annotations 核对原图。")
+    if len(dims)>1 and "occurrence" not in args:
+        raise ValueError(f"该尺寸在图上放置 {len(dims)} 次，须由 annotations 确认 occurrence 后重查。")
+    occurrence=args.get("occurrence",dims[0]["occurrence"])
+    if type(occurrence) is not int or occurrence<0:
+        raise ValueError("occurrence 须为从零开始的非负整数。")
+    dim=next((r for r in dims if r["occurrence"]==occurrence),None)
+    if dim is None:
+        raise ValueError("该 occurrence 没有对应的尺寸实例。")
+    from frame_point_relations import contact_tolerance
+    tolerance=contact_tolerance(scan,args)
+    answer={"mode":"dimension_targets","status":scan["status"],"drawing_units":scan["units"],
+            "dimension":{**_dimension_ref(dim),"dimension_type":dim["dimension_type"],"text":_caption(dim)},
+            "tolerance":tolerance,"items":[],"skipped":scan["skipped"],
+            "scope":"只比较图面 WCS 的有限线段、圆弧、椭圆及完整圆或椭圆中心。distance 是到所列吸附点或边的距离，edge_distance 是到边的距离。"
+                    "同一放置链不证明属于同一零件或视图；重叠投影、中心线和虚线也可能出现。候选最多列八个，候选数按支持的图元计。"}
+    if dim["dimension_type"] not in ("aligned","linear") or len(dim["extension_points_xy"])!=2:
+        answer.update(status="unavailable",reason="只支持具有两个原始尺寸界点的线性或对齐标注。")
+        return answer
+    for i,point in enumerate(dim["extension_points_xy"],1):
+        matches=_extension_targets(point,dim,rows,tolerance,scan["complete_scan"])
+        answer["items"].append({"point":f"extension{i}",**matches})
+    return answer
+
+
 def _readable(text):
     text=re.sub(r"\\[fFcChH][^;{}]*;", "", text).replace("{","").replace("}","")
     text=re.sub(r"%%c","Ø",text,flags=re.I)
@@ -216,13 +339,46 @@ def _marked_axis(row):
             any(s in names for s in ("CENTER","CENTRE","ISO04W","中心线","中心線")))
 
 
+_NOTE_AXES=r"(\d+(?:\.\d+)?)\s*[*x×]\s*(\d+(?:\.\d+)?)"
+_BLANK_AXES=re.compile(r"[ØΦφ⌀]\s*\d+(?:\.\d+)?\s*[（(]\s*"+_NOTE_AXES+r"\s*[）)]",re.I)
+_LABELED_AXES=re.compile(r"(?:(?<![A-Z])(?:OVAL|OVER|ELLIPSE|RECT(?:ANGULAR)?)|椭圆|橢圓|矩形|方管|扁管|压扁|壓扁|成[型形](?:后|後)?|成品截面)"
+                         r"\s*[:：]?\s*[（(]?\s*"+_NOTE_AXES,re.I)
+
+
+def section_extent_pairs(text):
+    """Literal paired extents in section notes, in printed order. No width/height assignment."""
+    matches=[tuple(map(float,m.groups())) for pattern in (_BLANK_AXES,_LABELED_AXES) for m in pattern.finditer(text)]
+    return list(dict.fromkeys(matches))
+
+
+_SINGLE_DIAMETER_TUPLE=re.compile(r"[ØΦφ⌀]\s*(\d+(?:\.\d+)?)\s*[*×x]\s*(\d+(?:\.\d+)?)"
+                                  r"\s*[*×x]\s*(<>|\d+(?:\.\d+)?)",re.I)
+
+
+def dimensioned_diameter_tuple(row,text):
+    """A single diameter glyph needs independent axial dimension geometry."""
+    match=_SINGLE_DIAMETER_TUPLE.fullmatch(text.strip())
+    ends=row.get("extension_points_xy",[])
+    if not match or row.get("dimension_type") not in ("aligned","linear","rotated") or len(ends)!=2:
+        return None
+    length=math.dist(*ends)
+    stated=length if match[3]=="<>" else float(match[3])
+    measured=row.get("measurement_in_definition")
+    if length>0 and math.isclose(length,stated,rel_tol=.001) and (
+            measured is None or math.isclose(length,measured,rel_tol=.001)):
+        return match
+    return None
+
+
 def _callout_class(row,text):
-    if re.search(r"[ØΦ⌀]\s*[\d.]+\s*[*x×]\s*[ØΦ⌀]",text,re.I):
+    if re.search(r"[ØΦ⌀]\s*[\d.]+\s*[*x×]\s*[ØΦ⌀]",text,re.I) or dimensioned_diameter_tuple(row,text):
         return "diameter series"
     if re.search(r"[\d.]\s*[*x×]\s*[\d.]+\s*T\b",text,re.I):
         return "stock"
     if re.search("oval|椭圆|橢圓",text,re.I):
         return "oval"
+    if section_extent_pairs(text):
+        return "section extents"
     if re.search(r"[a-z]{1,8}\s*[:=]\s*[\d.]",text,re.I):
         return "named dimension"
     if re.search(r"[ØΦ⌀]|(?:^|\s)M\s*\d|铰孔|鉸孔|REAM",text,re.I):
@@ -262,7 +418,7 @@ def _annotation_and_axis_candidates(rows,repeats):
         step=max(math.dist(extent[:2],extent[2:])*.04,1e-8)
         # Only genuine stock labels are associated with nearby source axes. Named
         # dimensions retain their actual extension points instead of a guessed member.
-        stock=[r for r in labels if r["category"] in ("stock","oval")]
+        stock=[r for r in labels if r["category"] in ("stock","oval","section extents")]
         nearby={}
         for r in stock:
             x,y=r["anchor_xy"]
@@ -285,7 +441,7 @@ def _annotation_and_axis_candidates(rows,repeats):
         for row in labels+axes:
             key="near_callouts" if row["type"]=="centerlines" else "near_axes"
             row[key]=sorted(row[key],key=lambda r:r["distance"])[:3]
-    priorities=["diameter series","named dimension","stock","oval","diameter or thread","dimension"]
+    priorities=["diameter series","named dimension","stock","oval","section extents","diameter or thread","dimension"]
     labels.sort(key=lambda r:(priorities.index(r["category"]),-abs(r.get("measurement_in_definition") or 0)))
     axes.sort(key=lambda r:-r["span"])
     return labels,axes
@@ -590,11 +746,27 @@ def _compact(row,repeats,places):
     return compact
 
 
-def sketch_evidence(dxf_path, args):
+def with_resolved_units(scan, unit_info):
+    if unit_info is None:
+        return scan
+    unit = unit_info.get("unit") if unit_info.get("status") == "resolved" else None
+    code = next((k for k, v in CAD_UNITS.items() if v[0] == unit), 0)
+    return {**scan, "units": unit or "待确认", "units_code": code}
+
+
+def sketch_evidence(dxf_path, args, *, unit_info=None):
     """Return raw drawing evidence by location, entity handle or placed block, with pagination."""
     mode=args.get("mode","features" if "feature" in args else "overview")
     if mode not in SURVEY_SCHEMA["mode"]["enum"]:
-        raise ValueError("mode must be overview, annotations, blocks, views, geometry, or features.")
+        raise ValueError("Unknown survey mode. Choose one of "+", ".join(SURVEY_SCHEMA["mode"]["enum"])+".")
+    if "occurrence" in args and mode!="dimension_targets":
+        raise ValueError("Top-level occurrence applies only to dimension_targets. In point_relations, put occurrence inside the point reference.")
+    if "tolerance" in args and mode not in ("dimension_targets","point_relations"):
+        raise ValueError("tolerance applies only to dimension_targets and point_relations.")
+    if "points" in args and mode!="point_relations":
+        raise ValueError("points applies only to point_relations.")
+    if "outline" in args and mode!="trace_outline":
+        raise ValueError("outline applies only to trace_outline.")
     output=args.get("format","compact")
     if output not in ("compact","full"):
         raise ValueError("format must be compact or full.")
@@ -694,6 +866,16 @@ def sketch_evidence(dxf_path, args):
     scan,source_rows,repeats,feature_cache=snapshot
     if "matched_count" not in scan:
         return scan
+    if mode in ("dimension_targets","point_relations","trace_outline"):
+        scan=with_resolved_units(scan,unit_info)
+    if mode=="point_relations":
+        from frame_point_relations import point_relations
+        return point_relations(scan,source_rows,args)
+    if mode=="trace_outline":
+        from frame_profile_extrusions import trace_outline_evidence
+        return trace_outline_evidence(scan,source_rows,args)
+    if mode=="dimension_targets":
+        return _dimension_targets(scan,source_rows,args)
     if mode=="features":
         candidates=_features_from_snapshot(snapshot,family)
         candidate_report=feature_cache.get("reports",{}).get(family,{})

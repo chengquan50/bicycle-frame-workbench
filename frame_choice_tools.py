@@ -3,7 +3,7 @@ import math
 import re
 from collections import Counter, defaultdict
 
-from frame_agent_evidence import drawing_snapshot
+from frame_agent_evidence import drawing_snapshot,section_extent_pairs
 
 
 def _object(properties,required=()):
@@ -22,6 +22,7 @@ CARDS_SCHEMA=_object({"family":{"type":"string","enum":list(_FAMILIES)},
                      "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":32}})
 _FIELDS=("head_od","head_id","seat_od","seat_wall","bb_width","bb_od","bb_id","rear_spacing","dropout_thickness","dropout_slot")
 _PROFILE=_object({key:_STRING for key in ("stock","oval","w","h","wall","same")} | {"round":{"type":"boolean"}})
+_PROFILE["description"]="stock 读料管；成形尺寸的 w、h 按侧视方向分别选择注记 A.extent1 / A.extent2（原文顺序）。"
 _END_REFS=_object({"handles":_array(_STRING,2,12),"reason":_STRING},["handles","reason"])
 _TUBE=_array({"oneOf":[_STRING,_PROFILE]},3,4)
 _REASON=dict(_STRING,description="用中文说明为何这些节点与管件属于所选车架。")
@@ -42,7 +43,7 @@ _POINT.update({v:v for v in tuple(_POINT.values())})
 _ROLES={"top":"main","down":"main","curved":"main","brace":"brace","chainstay":"chainstay","seatstay":"seatstay"}
 _LABELS={"top":"Upper tube","down":"Down tube","curved":"Curved member","brace":"Diagonal brace",
          "chainstay":"Chain stays","seatstay":"Seat stays"}
-_DIM_METHODS={"dimension","diameter","length","spacing","stock_od","stock_wall","head_inner","head_outer","ellipse_width","ellipse_height"}
+_DIM_METHODS={"dimension","diameter","length","spacing","stock_od","stock_wall","head_inner","head_outer","ellipse_width","ellipse_height","extent1","extent2"}
 
 
 def _require(condition,message):
@@ -323,6 +324,41 @@ def _axis_routes(axes,tolerance):
     return chains
 
 
+def _interior_hosts(row,end,axes,tolerance):
+    """Other finite marked axes reached transversely by this placed endpoint in side projection."""
+    from frame_agent_evidence import _distance,_edge_scope
+    p=_endpoints(row)[end]
+    tangent=_axis_tangent(row,end)
+    if tangent is None:
+        return []
+    found=[]
+    for host in axes:
+        if host is row:
+            continue
+        x,y,x2,y2=host["bounds_xy"]
+        if not (x-tolerance<=p[0]<=x2+tolerance and y-tolerance<=p[1]<=y2+tolerance):
+            continue
+        if _edge_scope(host)!=_edge_scope(row) or min(math.dist(p,v) for v in _endpoints(host))<=tolerance*2:
+            continue
+        if _distance(p,host)[0]>tolerance:
+            continue
+        if "cos_axis_xy" in host:
+            # Derivative of the placed parametric ellipse at the contact.
+            u,v=host["cos_axis_xy"],host["sin_axis_xy"]
+            dx,dy=_delta(p,host["center_xy"])
+            co=dx*v[1]-dy*v[0]
+            si=u[0]*dy-u[1]*dx
+            direction=[b*co-a*si for a,b in zip(u,v)]
+        else:
+            direction=_delta(host["end_xy"],host["start_xy"])
+        length=math.hypot(*direction)
+        if length and abs(_dot(tangent,direction))<math.cos(math.radians(2))*length:
+            found.append(host)
+            if len(found)==2:
+                break
+    return found
+
+
 def _wall_runs(axes,pairs,rows,scale):
     """Project measured wall endpoints and their connecting cuts onto the marked line.
 
@@ -510,7 +546,7 @@ def cards(dxf_path,args=None,*,unit_info=None):
     def rank_label(r):
         if r in ordered:
             return 0
-        return {"diameter series":1,"stock":2,"oval":3,"named dimension":4}.get(r.get("category"),5)
+        return {"diameter series":1,"stock":2,"oval":3,"section extents":3,"named dimension":4}.get(r.get("category"),5)
     labels.sort(key=rank_label)
     pairs=drawing_features(dxf_path,"parallel_edges") if mode in ("overview","axes","anchors","pairs","wall_runs") else []
     runs=_wall_runs(axes,pairs,raw,scale) if mode in ("overview","axes","anchors","wall_runs") else {}
@@ -552,6 +588,14 @@ def cards(dxf_path,args=None,*,unit_info=None):
             loc=(" e1="+xy(ends[0])+" e2="+xy(ends[1])) if len(ends)==2 else (" @"+xy(r["anchor_xy"]))
             neighbors=near_refs(r,"near_axes")
             msg=ref(r)+" "+r["text"][:110]+loc+(" ~"+neighbors if neighbors else "")
+            if r["category"]=="diameter series":
+                msg+=" | 管径用 .head_inner/.head_outer，核对管口轴长及尺寸界点"
+            pairs_in_note=section_extent_pairs(r["text"])
+            if len(pairs_in_note)==1:
+                first,second=pairs_in_note[0]
+                msg+=f" | 成形轴 .extent1={first:g},.extent2={second:g}（按侧视定 w/h）"
+                if r["category"]=="stock" or re.search(r"[ØΦ⌀].*?\)\s*[*×x]\s*[\d.]+\s*T\b",r["text"],re.I):
+                    msg+="；料管 .stock_od/.stock_wall"
             matches,hs=_dimension_matches(r,rows,scale,ref,xy)
             if matches:
                 msg+=" | "+"; ".join(matches)
@@ -560,7 +604,9 @@ def cards(dxf_path,args=None,*,unit_info=None):
     if mode in ("overview","axes"):
         table=[]
         known_scale=(unit_info or {}).get("mm_per_unit") or {1:25.4,2:304.8,4:1.,5:10.,6:1000.}.get(scan.get("units_code"))
-        routes=_axis_routes(axes,.001/known_scale if known_scale else 1e-6)
+        tolerance=.001/known_scale if known_scale else 1e-6
+        routes=_axis_routes(axes,tolerance)
+        page_size=min(16,limit) if mode=="overview" else limit
         for index,r in enumerate(axes):
             a,b=_endpoints(r)
             kind=str(r["source_type"])
@@ -595,8 +641,20 @@ def cards(dxf_path,args=None,*,unit_info=None):
                 measure=f"{gap*known_scale:.4g}mm" if known_scale else f"{gap:.4g}原图单位"
                 msg+=f" | chain={chain} [{xy(_endpoints(axes[first])[first_end])} > {xy(_endpoints(axes[last])[1-last_end])}] Δ={measure}, ∠={turn:.2f}°"
                 hs.extend(axes[j]["handle"] for j,_ in route)
+            if offset<=index<offset+page_size:
+                ends=((r,0),(r,1))
+                if index in routes:
+                    ends=((axes[first],first_end),(axes[last],1-last_end))
+                hits=[]
+                for leaf,end in ends:
+                    hosts=_interior_hosts(leaf,end,axes,tolerance)
+                    if hosts:
+                        hits.append(f"{ref(leaf)}.{('start','end')[end]}→"+"/".join(ref(v) for v in hosts))
+                        hs.extend(v["handle"] for v in hosts)
+                if hits:
+                    msg+=" | 端点落在有限轴中段="+", ".join(hits)
             table.append((msg,hs))
-        groups["axes"]=_card_group(table,min(16,limit) if mode=="overview" else limit,offset)
+        groups["axes"]=_card_group(table,page_size,offset)
     if mode in ("overview","anchors"):
         table=[]
         for score,edge,axis,m,length in _crossing_edges(rows,axes,scores,scale):

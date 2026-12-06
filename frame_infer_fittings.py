@@ -5,7 +5,7 @@ import re
 
 import numpy as np
 
-from frame_drawing_evidence import _feature_rows, _geometry_layout, _header_encoding, _IDENTITY, _placements
+from frame_drawing_evidence import _compose, _feature_rows, _geometry_layout, _header_encoding, _IDENTITY, _placements
 from frame_infer_side import _text
 
 
@@ -31,12 +31,14 @@ def _drawing(top, blocks, encoding, side):
     labels=[]
 
     def shapes(kind, record, matrix, path):
-        if kind not in (b"LINE",b"ARC",b"CIRCLE",b"ELLIPSE"):
+        if kind not in (b"LINE",b"ARC",b"CIRCLE",b"ELLIPSE",b"LWPOLYLINE",b"POLYLINE"):
             return []
         found=[]
         try:
             for shape in _feature_rows(kind,record,matrix,encoding):
                 item={"kind":kind, "handle":record.get(5,b"").decode("ascii"), "parents":path}
+                if kind in (b"LWPOLYLINE",b"POLYLINE"):
+                    item["kind"] = b"ARC" if "sweep_rad" in shape else b"LINE"
                 for key,out in (("start_xy","a"),("end_xy","b"),("center_xy","center")):
                     if key in shape:
                         item[out]=(np.array(shape[key])-origin)*orientation
@@ -50,33 +52,57 @@ def _drawing(top, blocks, encoding, side):
             pass
         return found
 
+    def add_label(kind,rec,matrix,path,placement):
+        a,b,c,d,tx,ty=matrix
+        linear=np.array([[a,b],[c,d]])
+        p=linear@np.array([float(rec[10]),float(rec[20])])+np.array([tx,ty])
+        label=_text(rec.get(1,b""),encoding).strip(); handle=rec.get(5,b"").decode("ascii")
+        pos=(p-origin)*orientation
+        labels.append((label,pos,handle))
+        if not path and not (_CLOCK.search(label) or re.fullmatch(r'[LR]\s+[LR]',label.upper())):return
+        angle=math.radians(float(rec.get(50,0))) if kind==b'TEXT' else 0.
+        baseline=np.array([math.cos(angle),math.sin(angle)])
+        if kind==b'MTEXT' and 11 in rec and 21 in rec:
+            baseline=np.array([float(rec[11]),float(rec[21])])
+        transformed=(linear@baseline)*orientation
+        if _size(transformed)<1e-9:return
+        objects.append({'kind':b'TEXT_FRAME','handle':handle,'parents':path,'placement':placement,
+                        'text':label,'anchor':pos,'height':float(rec.get(40,1))*_size(transformed),
+                        'baseline':transformed/_size(transformed)})
+
+    def inserted(rec, parent, path, ancestors, placement):
+        key=rec.get(2,b"").upper()
+        if key not in blocks or key in ancestors:
+            return
+        base,rows=blocks[key]
+        handle=rec.get(5,b"").decode("ascii")
+        path=[*path,handle]
+        for row,column,local in _placements(rec,base):
+            occurrence=(*placement,(handle,row,column))
+            matrix=_compose(parent,local)
+            children=[]
+            for kind,record in rows:
+                if kind==b"INSERT":
+                    inserted(record,matrix,path,ancestors | {key},occurrence)
+                elif kind in (b"TEXT",b"MTEXT"):
+                    add_label(kind,record,matrix,path,occurrence)
+                else:
+                    for shape in shapes(kind,record,matrix,path):
+                        shape['placement']=occurrence
+                        children.append(shape)
+            if children:
+                groups.append((handle,children))
+                objects.extend(children)
+
     for kind,rec in top:
         if kind in (b"TEXT",b"MTEXT"):
-            p=np.array([float(rec[10]),float(rec[20])])
-            label=_text(rec.get(1,b""),encoding).strip(); handle=rec.get(5,b"").decode("ascii")
-            pos=(p-origin)*orientation
-            labels.append((label,pos,handle))
-            if _CLOCK.search(label) or re.fullmatch(r'[LR]\s+[LR]',label.upper()):
-                angle=math.radians(float(rec.get(50,0))) if kind==b'TEXT' else 0.
-                direction=np.array([math.cos(angle),math.sin(angle)])
-                if kind==b'MTEXT' and 11 in rec and 21 in rec:
-                    direction=np.array([float(rec[11]),float(rec[21])])
-                objects.append({'kind':b'TEXT_FRAME','handle':handle,'parents':[],
-                                'text':label,'anchor':pos,'height':float(rec.get(40,1))*scale,
-                                'baseline':direction*orientation/scale})
+            add_label(kind,rec,_IDENTITY,[],())
         elif kind==b"DIMENSION" and all(i in rec for i in (13,23,14,24)):
             objects.append({'kind':kind,'handle':rec.get(5,b'').decode('ascii'),'parents':[],
                             'a':(np.array([float(rec[13]),float(rec[23])])-origin)*orientation,
                             'b':(np.array([float(rec[14]),float(rec[24])])-origin)*orientation})
         elif kind==b"INSERT":
-            key=rec.get(2,b"").upper()
-            if key not in blocks: continue
-            base,rows=blocks[key]
-            h=rec.get(5,b"").decode("ascii")
-            for _,_,matrix in _placements(rec,base):
-                children=[s for k,r in rows for s in shapes(k,r,matrix,[h])]
-                groups.append((h,children))
-                objects.extend(children)
+            inserted(rec,_IDENTITY,[],set(),())
         else:
             objects.extend(shapes(kind,rec,_IDENTITY,[]))
     return groups,objects,labels
@@ -410,6 +436,31 @@ def infer_fittings(dxf_path,side,sections=None):
     except (OSError,ValueError,KeyError,OverflowError):
         return {"fittings":[],"unresolved":["附件所在图块或端视投影无法解析，待核对附件详图。"],"method":method}
     fittings,notes=_cable_guides(groups,objects,labels,side)
+    from frame_stepped_guides import infer_stepped_guides
+    guided,unplaced=infer_stepped_guides(objects,labels,side)
+    from frame_paired_guides import infer_paired_guides
+    dual=infer_paired_guides(dxf_path,side,objects,labels)
+    from frame_stay_end_sections import register_guide_on_formed_host, guide_station_symbols
+    stay_ends=(sections or {}).get("stay_ends",{})
+    station_proofs={}
+    if any(s.get("basis")=="dimensioned_taper" for s in stay_ends.values()):
+        from frame_agent_evidence import drawing_snapshot
+        from frame_detail_profiles import _visible, _scope
+        from frame_eye_mounts import _project
+        walls=[(r["handle"],np.array(r["start_xy"]),np.array(r["end_xy"]),_scope(r)) for row in drawing_snapshot(dxf_path)[1]
+               if row["type"]=="LINE" and _visible(row) for r in [_project(row,side)]]
+        station_proofs=guide_station_symbols(guided,stay_ends,walls)
+    for guide in guided:
+        host=(sections or {}).get("stay_ends",{}).get(guide["member_role"])
+        if host and not register_guide_on_formed_host(guide,host,station_proofs.get(id(guide))):
+            notes.append("图元 "+guide["handles"][0]+" 在实测缩口段上的安装方位与侧视图不符，未生成。")
+            continue
+        fittings.append(guide)
+    replaced={g["handles"][0] for g in dual}
+    notes.extend(note for note in unplaced if not any(ref in note.split() for ref in replaced))
+    fittings.extend(dual)
+    for item in dual:
+        notes.extend(item["assumptions"])
     clamp=_seat_clamp(groups,side,objects)
     if clamp:
         fittings.append(clamp)
@@ -420,6 +471,10 @@ def infer_fittings(dxf_path,side,sections=None):
     if slot:
         fittings.append(slot)
         notes.extend(slot['assumptions'])
+    from frame_eye_mounts import infer_eye_mounts
+    for mount in infer_eye_mounts(dxf_path,side):
+        fittings.append(mount)
+        notes.extend(mount['assumptions'])
     for fitting in fittings:
         if fitting["kind"]=="cable_guide":
             notes.extend(fitting["assumptions"])

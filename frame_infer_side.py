@@ -97,9 +97,9 @@ def _dimension_anchors(top, encoding, scale):
         match = _HEAD.search(label.replace(" ", ""))
         if match is None:
             continue
-        small, large = sorted(float(n) for n in match.groups()[:2])
+        small, large = sorted(float(n)*scale for n in match.groups()[:2])
         raw_length = _length(b-a)*scale
-        declared = raw_length if match[3] == "<>" else float(match[3])
+        declared = raw_length if match[3] == "<>" else float(match[3])*scale
         if 10 <= small < large <= 120 and 20 <= declared <= 400:
             if abs(raw_length-declared) > max(1., declared*.02):
                 raise ValueError("头管标注的轴长与引线点间距不符，请核实图纸比例。")
@@ -304,7 +304,7 @@ def _rear_members(lines, axle, seat_top):
     return [items[0] for items in choices.values()]
 
 
-def _apply_notes(top, encoding, transform, members):
+def _apply_notes(top, encoding, transform, members, scale=1.):
     # Assign written tube-stock callouts to the nearest evidenced member path.
     # Oval side height is disambiguated by independently measured parallel flanks.
     stock={}; oval={}
@@ -324,9 +324,9 @@ def _apply_notes(top, encoding, transform, members):
         if distance > max(38.,members[i].get("height_mm",20.)*.85):
             continue
         if tube:
-            stock.setdefault(i,[]).append((distance,*map(float,tube.groups()),_handle(rec)))
+            stock.setdefault(i,[]).append((distance,*(float(n)*scale for n in tube.groups()),_handle(rec)))
         if shape:
-            oval.setdefault(i,[]).append((distance,*map(float,shape.groups()),_handle(rec)))
+            oval.setdefault(i,[]).append((distance,*(float(n)*scale for n in shape.groups()),_handle(rec)))
     for i,m in enumerate(members):
         if i in stock:
             _,dia,wall,h=min(stock[i])
@@ -344,16 +344,16 @@ def _apply_notes(top, encoding, transform, members):
                 if h not in m["handles"]: m["handles"].append(h)
 
 
-def infer_side(dxf_path):
+def infer_side(dxf_path, *, unit_info=None):
     """Return independently inferred X/Z paths, landmarks and traceable evidence in mm."""
     with Path(dxf_path).open("rb") as stream:
         top,_,header=_geometry_layout(stream)
     encoding=_header_encoding(header)
-    units=int(header.get("$INSUNITS",0))
-    factors={1:25.4,2:304.8,4:1.,5:10.,6:1000.}
-    if units not in factors:
-        raise ValueError("DXF 缺少可确认的线性单位，请用毫米等明确单位重新导出。")
-    scale=factors[units]
+    from frame_units import drawing_unit_info
+    units=unit_info or drawing_unit_info(dxf_path)
+    if units["status"]!="resolved":
+        raise ValueError(units["detail"])
+    scale=units["mm_per_unit"]
     bb,axle,h1,h2,head_id,head_od,hh,rh,rc_method=_dimension_anchors(top,encoding,scale)
     sign=1 if bb[0]>axle[0] else -1
     def transform(p):
@@ -382,7 +382,7 @@ def infer_side(dxf_path):
         seat_handles.append(caps[0].handle)
     members.extend(_rear_members(lines,axle,seat_top))
     seat=_member("Seat sleeve","seat","seat",[seat_bottom,seat_top],seat_cap.length,seat_handles.copy())
-    _apply_notes(top,encoding,transform,[*members,seat])
+    _apply_notes(top,encoding,transform,[*members,seat],scale)
     seat_od=seat_cap.length
     if "stock_od_mm" in seat and abs(seat["stock_od_mm"]-seat_od)<.25:
         seat_od=seat["stock_od_mm"]

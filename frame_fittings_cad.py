@@ -25,9 +25,11 @@ def fitting_specs(plan):
     counts = {}
     for item in plan.get("fittings", []):
         kind = item["kind"]
+        if kind=='eye_mount_plate':
+            continue  # One drawing item creates a pair of separately measured plates.
         if kind=='seat_mouth_slot':
             continue  # This feature is machined into the seat tube itself.
-        if kind == "cable_guide":
+        if kind in ("cable_guide","dual_cable_guide"):
             section = item["member_section"]
             hand=item.get("host_side")
             foot = vector_xz(item["axis_foot_xz"])
@@ -45,7 +47,7 @@ def fitting_specs(plan):
             if not candidates:
                 raise ValueError(f"Missing cable guide support for section {section!r}")
             support = min(candidates)[1]
-            prefix = "Cable guide"
+            prefix = "Dual cable guide" if kind=="dual_cable_guide" else "Cable guide"
         elif kind == "seat_clamp":
             support, prefix = "Seat tube", "Seat collar"
         else:
@@ -80,7 +82,26 @@ def _guide_basis(item, support):
     slope=(center_y(foot+flat*step)-center_y(foot-flat*step))/(2*step)
     axis=flat+App.Vector(0,slope,0); axis.normalize()
     foot.y=center_y(foot)
-    return foot,axis,normal,normal.cross(axis)
+    lateral=normal.cross(axis)
+    if item.get('stepped_profile'):
+        # A curved or swept stay can have an actual section centre displaced from
+        # its side-view polyline. Register section offsets to the physical section.
+        # Leave the original side-view station in the separate readback.
+        w,h=item['host_section_wh_mm']
+        extent=2*max(w,h)+20
+        plane=Part.makePlane(extent,extent,foot,axis)
+        plane.translate(foot-plane.BoundBox.Center)
+        loop=support.section(plane)
+        points=[p for edge in loop.Edges for p in edge.discretize(Deflection=.02)]
+        if not points:
+            raise ValueError("Cannot section the specified guide host at its side station")
+        for basis,expected in ((lateral,w),(normal,h)):
+            vals=[(p-foot).dot(basis) for p in points]
+            lo,hi=min(vals),max(vals)
+            if abs(hi-lo-expected)>max(1.,.06*expected):
+                raise ValueError("Actual stay section differs from the measured guide section")
+            foot+=basis*((hi+lo)/2)
+    return foot,axis,normal,lateral
 
 
 def cable_guide(item, support, label, notes):
@@ -103,7 +124,11 @@ def cable_guide(item, support, label, notes):
     if abs(correction) > outer/4:
         raise ValueError(f"{label}: section center requires a {correction:.3f} mm shift to reach the tube")
     center += outward*correction
-    shape = sleeve(center, axis, length, outer, inner)
+    if item.get("stepped_profile"):
+        from frame_stepped_guides_cad import stepped_shape
+        shape = stepped_shape(center,axis,lateral,normal,item)
+    else:
+        shape = sleeve(center, axis, length, outer, inner)
     if abs(correction) > .01:
         notes.append(f"{label}：剖面上的孔心位置按实建管面法向微调 {correction:+.3f} mm，以贴合管壁。")
     if not item.get("lateral_sign_confirmed"):
@@ -181,7 +206,10 @@ def make_fittings(plan, params, parts, notes):
     result = []
     for label, item, host in fitting_specs(plan):
         support = supports[host]
-        if item["kind"] == "cable_guide":
+        if item["kind"] == "dual_cable_guide":
+            from frame_paired_guides_cad import make_paired_guide
+            shape=make_paired_guide(item,support)
+        elif item["kind"] == "cable_guide":
             shape = cable_guide(item, support, label, notes)
         elif item.get('ear_hole_diameter_mm'):
             shape=_ear_collar(item,params)
@@ -197,13 +225,18 @@ def make_fittings(plan, params, parts, notes):
             raise ValueError(f"{label} does not contact {host}: {gap:.3f} mm apart")
         result.append((label, shape))
         notes.extend(item.get("assumptions", []))
-    return result
+    from frame_eye_mounts_cad import make_mounts
+    return result+make_mounts(plan,params,parts,notes)
 
 
 def measure_fittings(plan, params, shapes):
     """Read named B-rep faces and support distances from the reopened STEP."""
     checks = []
     for label, item, host in fitting_specs(plan):
+        if item["kind"]=="dual_cable_guide":
+            from frame_paired_guides_cad import measure_paired_guide
+            checks.extend(measure_paired_guide(shapes[label],item,shapes[host],label))
+            continue
         axis = (_guide_basis(item,shapes[host])[1] if item['kind']=='cable_guide'
                 else direction(item["axis_xz"]))
         shape = shapes[label]
@@ -223,6 +256,11 @@ def measure_fittings(plan, params, shapes):
                 (f"gap to {host}", 0., shape.distToShape(shapes[host])[0], .1)):
             checks.append({"field":f"{label} {feature}", "expected":round(expected,5),
                            "measured":round(measured,5), "unit":"mm", "passed":abs(measured-expected)<=tolerance})
+        if item.get("stepped_profile"):
+            from frame_stepped_guides_cad import stepped_measurements
+            _,guide_axis,normal,lateral=_guide_basis(item,shapes[host])
+            for row in stepped_measurements(shape,guide_axis,lateral,normal,item):
+                checks.append({**row,"field":f"{label} {row['field']}"})
         if item.get('ear_hole_diameter_mm'):
             # Distinct transverse cylinders delineate the punched hole and the
             # rounded back of each ear. Use the reimported B-rep surfaces.
@@ -249,7 +287,8 @@ def measure_fittings(plan, params, shapes):
         for field,expected,measured in [('depth',item['slot_depth_mm'],depth),('tip radius',item['relief_radius_mm'],radius)]:
             checks.append({'field':'Seat tube mouth slot '+field,'expected':expected,'measured':round(measured,5),'unit':'mm',
                            'passed':abs(measured-expected)<.12})
-    return checks
+    from frame_eye_mounts_cad import measure_mounts
+    return checks+measure_mounts(plan,params,shapes)
 
 
 def registration_readback(plan,shapes):

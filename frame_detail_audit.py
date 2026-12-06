@@ -166,6 +166,72 @@ def _sleeve_check(handle,shapes,symbol,side,cyls):
                   action='比较侧视与端视约束；站位或偏置有冲突时列明采用哪一视图。')
 
 
+def _landmark_placements(dxf,side):
+    from frame_agent_evidence import drawing_snapshot
+    refs=side.get('evidence',{}).get('landmark_refs',{})
+    wanted={r['handle'].upper() for r in refs.values() if isinstance(r,dict) and r.get('handle')}
+    if not wanted:
+        return {}
+    rows_by_handle={}
+    for row in drawing_snapshot(dxf)[1]:
+        if row['handle'].upper() in wanted:
+            rows_by_handle.setdefault(row['handle'].upper(),[]).append(row)
+    placements={}
+    for name,ref in refs.items():
+        if not isinstance(ref,dict) or not ref.get('handle'): continue
+        rows=rows_by_handle.get(ref['handle'].upper(),[])
+        if 'occurrence' in ref:
+            rows=[r for r in rows if r['occurrence']==ref['occurrence']]
+        if len(rows)==1:
+            placements[name]=tuple((p['handle'],p['row'],p['column']) for p in rows[0]['insert_path'])
+    return placements
+
+
+def _clipped_registration(shapes, pts, side, placements, low, high, view_low, view_high):
+    # Only consider a sliver at the selected side-view boundary. Keep the fixed
+    # frame footprint in _raw_checks independent of this allowance.
+    outside=np.maximum(view_low-low,0)+np.maximum(high-view_high,0)
+    if np.any(outside>np.minimum(5.,.10*(high-low))):
+        return None
+    shown=pts[np.all((pts>=view_low)&(pts<=view_high),axis=1)]
+    if not len(shown):
+        return None
+    clip={'outside_span_xz_mm':_round(outside),'registration':'proximity_only'}
+    refs=side.get('evidence',{}).get('landmark_refs',{})
+    for name,xy in side['landmarks'].items():
+        point=np.asarray(xy)
+        if not np.all((point>=view_low)&(point<=view_high)):
+            continue
+        ref=refs.get(name,{})
+        for shape in shapes:
+            if (not isinstance(ref,dict) or ref.get('handle','').upper()!=shape['handle'].upper()
+                    or placements.get(name)!=shape.get('placement')):
+                continue
+            which=ref.get('point'); key={'start':'a','end':'b','center':'center'}.get(which)
+            snap=shape.get(key)
+            if which=='mid' and 'sweep' not in shape:
+                snap=(shape['a']+shape['b'])/2
+            if snap is not None and np.linalg.norm(snap-point)<=0.05:
+                return dict(clip,registration='source_landmark',landmark=name,
+                            handle=shape['handle'],point=which,landmark_xz_mm=_round(point))
+        if np.all((point>=low)&(point<=high)):
+            clip['near_landmark']=name
+    if 'near_landmark' in clip:
+        return clip
+    for member in side.get('members',[]):
+        path=np.asarray(member.get('path',[]))
+        reach=member.get('height_mm',0)/2+1.5
+        for a,b in zip(path,path[1:]):
+            if np.any(np.maximum(a,b)+reach<low) or np.any(np.minimum(a,b)-reach>high):
+                continue
+            delta=b-a; square=delta@delta
+            if square>0:
+                t=np.clip((shown-a)@delta/square,0,1)
+                if np.any(np.linalg.norm(shown-a-t[:,None]*delta,axis=1)<=reach):
+                    return dict(clip,near_member=member.get('name') or member.get('role',''))
+    return None
+
+
 def _raw_checks(dxf,side,objects,cyls,view_bounds=None):
     from frame_infer_fittings import _drawing,_sleeve_rectangle
     from frame_drawing_evidence import _geometry_layout,_header_encoding
@@ -176,23 +242,39 @@ def _raw_checks(dxf,side,objects,cyls,view_bounds=None):
     if view_bounds is not None:
         native=np.asarray(view_bounds).reshape(2,2)
         local=(native-np.asarray(side['origin_drawing_xy']))*np.array([side['x_sign'],1])*side.get('drawing_unit_to_mm',1.)
-        low=np.maximum(low,local.min(axis=0)); high=np.minimum(high,local.max(axis=0))
-    tree=None; checks=[]
+        view_low,view_high=local.min(axis=0),local.max(axis=0)
+    tree=None; placements=None; checks=[]
     for handle,shapes in groups:
         if not 4<=len(shapes)<=160: continue
         raw=list(_source_traces(shapes))
         if not raw: continue
         pts=np.concatenate(raw)
-        if np.any(pts.min(axis=0)<low) or np.any(pts.max(axis=0)>high): continue
+        source_low,source_high=pts.min(axis=0),pts.max(axis=0)
+        if np.any(source_low<low) or np.any(source_high>high): continue
+        clip=None
+        if view_bounds is not None and (np.any(source_low<view_low) or np.any(source_high>view_high)):
+            if placements is None: placements=_landmark_placements(dxf,side)
+            clip=_clipped_registration(shapes,pts,side,placements,source_low,source_high,view_low,view_high)
+            if clip is None: continue
         sym=_sleeve_rectangle(shapes)
+        if clip and clip['registration']=='proximity_only':
+            uid=('symbol-' if sym else 'outline-')+handle
+            checks.append(_check(uid,'侧视窗口边界处的图块',[handle,*[s['handle'] for s in shapes]],
+                                 'unresolved',scope='view_clipped',view_clip=clip,
+                                 action='侧视窗口裁掉了图块的一部分。请核对共同基准及放置实例以确认是否同一投影。'))
+            continue
         if sym:
-            checks.append(_sleeve_check(handle,shapes,sym,side,cyls)); continue
+            check=_sleeve_check(handle,shapes,sym,side,cyls)
+            if clip: check['view_clip']=clip
+            checks.append(check)
+            continue
         if tree is None: tree=_step_edges(objects)
         distances=tree.query(pts)[0]; coverage=float(np.mean(distances<=1.5))
         checks.append(_check('outline-'+handle,'侧视范围内图块的轮廓回投',
                      [handle,*[s['handle'] for s in shapes]],'unresolved',
-                     scope='projection_only',center_xz_mm=_round((pts.max(axis=0)+pts.min(axis=0))/2),
+                     scope='projection_only',center_xz_mm=_round((source_high+source_low)/2),
                      matched_edge_fraction=round(coverage,3),distance_p90_mm=round(float(np.percentile(distances,90)),3),
+                     **({'view_clip':clip} if clip else {}),
                      tolerance_mm=1.5,action=('轮廓存在明显未覆盖区域，核对是否为当前装配投影或周边参照物。'
                            if coverage<.8 else '投影轮廓相近；仅凭一张侧视无法确认零件身份、内孔和横向位置。')))
     return checks
@@ -268,6 +350,110 @@ def _joint_contacts(obj,objects,side,role):
     return contacts
 
 
+def _stay_plate_checks(dxf,plan,objects,plate_audit):
+    """Measure each same-side terminal pair even when the whole assembly is connected elsewhere."""
+    from frame_agent_plan import _Sources,_assemble_path,_handles
+    from frame_detail_profiles import _selected_profile
+    from frame_infer_sections import _inside,_dist_segment
+    from frame_infer_sections import _projection_views,_read_annotations,_transverse
+    import FreeCAD as App, Part
+    side=plan["side"];members=side.get("members",[])
+    saved=plan.get("model_decision",{}).get("proposal",{}).get("members",[])
+    chosen={m["name"]:m for m in saved}
+    plate,_=_selected_profile(dxf,side)
+    labels={o.Label:o.Shape for o in objects}
+    pair=plate_audit.get("transverse_source_mm") or {}
+    unit_info=plan.get("model_decision",{}).get("resolved_evidence",{}).get("unit_evidence")
+    try:
+        dims,_,raw=_read_annotations(dxf,unit_info)
+    except ValueError:
+        dims,raw=[],[]
+    views=_projection_views(dims,raw)
+    scale=side.get("drawing_unit_to_mm",1.)
+    origin=np.array(side["origin_drawing_xy"])
+    signs=np.array([side.get("x_sign",1),side.get("z_sign",1)])
+    axle=origin+np.array(side["landmarks"]["rear_axle"])*signs/scale
+    checks=[]
+    for i,m in enumerate(members,1):
+        role=m.get("role")
+        if role not in ("chainstay","seatstay"): continue
+        spec=chosen.get(m["name"]); tip=None; front=None; handles=[]
+        if spec:
+            handles=list(_handles(spec.get("segments",[])))
+            try:
+                refs=_Sources(dxf,{"members":[spec]},{"status":"resolved","unit":"mm","mm_per_unit":scale,"source":"audit"})
+                path,*_=_assemble_path(refs,spec,lambda p:p)
+                tip,front=sorted((path[0],path[-1]),key=lambda p:math.dist(p,axle))
+            except (ValueError,KeyError):
+                pass
+        on_material=False
+        if plate and tip is not None:
+            outline=plate["outer_xy"]
+            boundary=min(_dist_segment(tip,a,b) for a,b in zip(outline,outline[1:]+outline[:1]))
+            on_material=(_inside(tip,outline) or boundary<=.15) and not any(_inside(tip,h) for h in plate["holes_xy"])
+        traces=[]
+        if pair and tip is not None and math.dist(tip,front)>.1:
+            direction=_unit(front-tip)
+            for view in views:
+                if (_unit(view["l"])@direction>.96 and abs(view["gap"]-pair["gap"])<.15
+                        and abs(view["thickness"]-pair["thickness"])<.15):
+                    trace=_transverse(view,raw,tip,front)
+                    if trace and trace["stations"][0][0]==0.: traces.append(trace)
+        trace=traces[0] if len(traces)==1 else {}
+        stations=trace.get("stations") or []
+        # The independent transverse pair must reach the rear station, overlapping
+        # the physical plate band with the tube's measured width. Interior-only
+        # curves and model-interpolated endpoints do not establish this joint.
+        section_width=m.get("width_mm") or 0.
+        registered=bool(pair and stations and trace.get("mapping")=="rear_to_front_fraction"
+                        and abs(stations[0][0])<1.e-6 and section_width>0
+                        and set(trace.get("handles",[]))-set(pair.get("handles",[]))
+                        and pair["gap"]/2-section_width/2<=abs(stations[0][1])<=pair["gap"]/2+pair["thickness"]+section_width/2)
+        proofs=list(dict.fromkeys([*handles,*((plate or {}).get("outer_handles",[])),*pair.get("handles",[]),*trace.get("handles",[])]))
+        for hand in ("L","R"):
+            tube_name=f"{i:02d} {m['name']} {hand}"; plate_name="Dropout "+hand
+            uid=f"stay-dropout-{i}-{hand}"
+            title=f"{hand}侧{('后上叉' if role=='seatstay' else '后下叉')} {m['name']} 至同侧叉片"
+            evidence=dict(terminal_xy=None if tip is None else _round(tip),terminal_on_plate_material=on_material,
+                          transverse_stay_end_registered=registered,paired_plates_measured=plate_audit.get("status")=="matched" and bool(pair))
+            if tube_name not in labels or plate_name not in labels:
+                checks.append(_check(uid,title,proofs,"unresolved",source=evidence,reason="无法在当前 STEP 唯一选择管件与同侧叉片。"))
+                continue
+            gap,nearest,_=labels[tube_name].distToShape(labels[plate_name])
+            measured={"component":tube_name,"plate":plate_name,"gap_mm":round(gap,4)}
+            if nearest:
+                pair0=nearest[0]
+                if tip is not None:
+                    target=(tip-origin)*signs*scale
+                    pair0=min(nearest,key=lambda pts:math.dist((pts[0].x,pts[0].z),target))
+                measured["closest_tube_xyz_mm"]=_round(_vector(pair0[0]))
+                measured["closest_plate_xyz_mm"]=_round(_vector(pair0[1]))
+            local_gap=None
+            if tip is not None and section_width>0:
+                target=(tip-origin)*signs*scale
+                radius=max(section_width,m.get("height_mm") or 0)/2+.15
+                box=labels[plate_name].BoundBox
+                zone=Part.makeBox(2*radius,box.YLength+4*radius,2*radius,
+                                  App.Vector(target[0]-radius,box.YMin-2*radius,target[1]-radius))
+                tube=labels[tube_name].common(zone); plate_zone=labels[plate_name].common(zone)
+                if tube.Solids and plate_zone.Solids:
+                    local_gap,pairs,_=tube.distToShape(plate_zone)
+                    if pairs:
+                        measured["terminal_tube_xyz_mm"]=_round(_vector(pairs[0][0]))
+                        measured["terminal_plate_xyz_mm"]=_round(_vector(pairs[0][1]))
+                measured["terminal_gap_mm"]=None if local_gap is None else round(local_gap,4)
+            required=bool(on_material and registered and evidence["paired_plates_measured"])
+            status=("matched" if local_gap is not None and local_gap<=.1 else "mismatch") if required else "unresolved"
+            reason=f"STEP 实测 {tube_name} 至 {plate_name} 最短距离 {gap:.4f} mm。"
+            if "terminal_gap_mm" in measured:
+                reason+=(f"源图管端窗口内距离 {local_gap:.4f} mm。" if local_gap is not None
+                         else "源图管端窗口内未同时找到两件材料。")
+            reason+=("原图管端与叉片材料相交，横向管端和成对叉片均有定位依据。"
+                     if required else "原图对这两件是否直接相接的依据不完整；此处记录实距。")
+            checks.append(_check(uid,title,proofs,status,source=evidence,measured=measured,reason=reason))
+    return checks
+
+
 def _rider_reference(side,objects,cyls):
     """Locate the actual wheel midplane and rider-right direction without using L/R labels."""
     lm=side.get('landmarks',{}); dims=side.get('dimensions',{})
@@ -315,6 +501,12 @@ def _handed_guide(uid,item,objects,cyls,side,annotation,reference):
             role='seatstay' if '上' in match[2] else 'chainstay' if '下' in match[2] else item.get('member_role')
             if role in ('seatstay','chainstay'):
                 demands.add((hand,role)); hs.append(handle)
+    # A directly matched end-section tag also conveys the observer's hand.
+    for handle,raw in rows:
+        if handle not in item.get('registration_constraints',{}).get('end_handles',[]):continue
+        tag=re.fullmatch(r'([CS])/S/([LR])',raw.strip().upper())
+        if tag:
+            demands.add((tag[2],'chainstay' if tag[1]=='C' else 'seatstay')); hs.append(handle)
     name=uid+'-mount-side'; label='走线座安装侧与指定宿主接触'
     if len(demands)!=1:
         return _check(name,label,hs,'unresolved',reason='没有唯一指定左/右宿主的已配准原图文字；截面偏置的绝对值不能确定安装侧。')
@@ -332,7 +524,7 @@ def _handed_guide(uid,item,objects,cyls,side,annotation,reference):
     for obj in objects:
         candidate=_axis_match(cyls,item['side_center_xz'],item['axis_xz'],item['od_mm'],
                               outside=True,projection=True,component=obj,finite=True)
-        if candidate and abs(candidate[1]['diameter']-item['od_mm'])<=.4 and abs(candidate[3]-item['length_mm'])<=1.:
+        if candidate and abs(candidate[1]['diameter']-item['od_mm'])<=.4 and abs(candidate[3]-item.get('stepped_profile',{}).get('wide_depth_mm',item['length_mm']))<=1.:
             matches.append(candidate[1])
     if len(matches)!=1:
         return _check(name,label,hs,'unresolved' if matches else 'missing',basis=reference,
@@ -359,8 +551,60 @@ def _handed_guide(uid,item,objects,cyls,side,annotation,reference):
                   contacts_by_rider_side=measures,action='依原图焊接侧复核有符号的横向位置和宿主接触。')
 
 
+def _stepped_guide(uid,item,objects,cyls,side):
+    """Locate the independently reopened object by its finite outer cylinder,
+    then test the counterbore, curved tip and directional open slot."""
+    from frame_fittings_cad import fitting_specs, _guide_basis
+    from frame_stepped_guides_cad import stepped_measurements
+    from FreeCAD import Vector
+    hs=item['handles']; label='开槽阶梯走线件的孔肩、圆弧和槽口'
+    _,_,host_name=next(fitting_specs({'side':side,'fittings':[item]}))
+    hosts=[o for o in objects if o.Label==host_name]
+    if len(hosts)!=1:
+        return _check(uid,label,hs,'unresolved',reason='本安装站缺少可识别的宿主截面。')
+    host=hosts[0]
+    try:
+        foot,axis,normal,lateral=_guide_basis(item,host.Shape)
+    except ValueError as exc:
+        return _check(uid,label,hs,'unresolved',reason=str(exc))
+    dy,dz=item['section_center_offsets_mm']
+    ideal=foot+lateral*dy+normal*dz
+    source=item['stepped_profile']
+    barrel=ideal+axis*(source['axial_sign']*(source['wide_depth_mm']-item['length_mm'])/2)
+    matches=[]
+    for obj in objects:
+        if obj is host:continue
+        match=_axis_match(cyls,_vector(barrel),_vector(axis),item['od_mm'],outside=True,component=obj,finite=True)
+        if match and match[2]<max(2.,item['od_mm']/4) and match[4]<2. and abs(match[1]['diameter']-item['od_mm'])<.2:
+            matches.append(match)
+    if len(matches)!=1:
+        return _check(uid,label,hs,'unresolved' if matches else 'missing',
+                      reason=f'按端视截面和有向站位检出 {len(matches)} 个候选外圆实体。')
+    match=matches[0]; obj=match[1]['object']; shape=obj.Shape
+    dimensions=stepped_measurements(shape,axis,lateral,normal,item)
+    gap=shape.distToShape(host.Shape)[0]
+    center=Vector(*match[1]['center'])-axis*(source['axial_sign']*(source['wide_depth_mm']-item['length_mm'])/2)
+    x,z=item['side_center_xz']
+    return _check(uid,label,hs,'matched' if gap<=.1 and all(r['passed'] for r in dimensions) else 'mismatch',
+                  measured=dict(component=obj.Label,support=host.Label,support_gap_mm=round(gap,4),
+                                source_end_adjustment_mm=round((center-ideal).Length,4),
+                                side_projection_offset_mm=round(math.hypot(center.x-x,center.z-z),4),
+                                checks=dimensions),
+                  reason='由 STEP 实体读取两段孔径和起止位置、弧面半径与两槽面距离，并以实体内外测试校验开口方向。')
+
+
 def _option(uid,item,objects,cyls,side):
     kind=item.get('kind') or item.get('type'); hs=item.get('handles',[])
+    if kind=='eye_mount_plate':
+        from frame_eye_mounts_cad import audit_mount
+        status,values=audit_mount(item,objects,side)
+        return _check(uid,'双眼件安装耳板的孔位和减重窗',hs,status,measured=values)
+    if kind=='dual_cable_guide':
+        from frame_paired_guides_cad import audit_paired_guide
+        status,values=audit_paired_guide(item,objects)
+        return _check(uid,'双通道走线座的两个孔、台阶和站位',hs,status,measured=values)
+    if kind=='cable_guide' and item.get('stepped_profile'):
+        return _stepped_guide(uid,item,objects,cyls,side)
     if kind=='seat_mouth_slot':
         profile=np.asarray(item['slot_profile_uz']); a,m,b=profile[-3:]
         # The slot relief circle is determined by its three points on the raw side arc.
@@ -480,7 +724,53 @@ def _option(uid,item,objects,cyls,side):
                   action='按对应图元核对源站位、轴向、孔与外径；记录无法统一的视图偏差。')
 
 
-def _execute(dxf,folder,source_sha,feature_items):
+def _forming_checks(dxf,plan,objects,feature_items):
+    decision=plan["model_decision"]
+    records={(r["bridge"],r["candidate"]):r for r in decision.get("formed_plate_choices",[])}
+    plates={uid:p for uid,(_,p) in feature_items.items() if p.get("type")=="profile_joint_plate"}
+    if not records and not any(p.get("forming_candidates") for p in plates.values()):
+        return []
+    from frame_detail_joints import infer_joint_details
+    from frame_forming_readback import measure_forming_station
+    # Independently re-pair drawing sections against outlines. A saved construction
+    # option alone is not evidence that the located crown exists on this drawing.
+    fresh=infer_joint_details(dxf,plan["side"],{**plan["sections"],"bridges":[]})["bridges"]
+    built={uid:i for i,uid in enumerate((u for u in decision.get("include_features",[])
+               if u in feature_items and feature_items[u][0]=="bridge"),1)}
+    shapes={o.Label:o.Shape for o in objects}
+    checks=[]; found=set()
+    for uid,plate in plates.items():
+        matches=[p for p in fresh if p.get("type")==plate["type"] and p.get("role")==plate.get("role")
+                 and math.dist(p["center_xz"],plate["center_xz"])<.02]
+        if len(matches)!=1:
+            continue
+        source=matches[0]
+        for entry in source.get("forming_candidates",[]):
+            pair=(uid,entry["id"]); found.add(pair)
+            info=records.get(pair,{})
+            basis=info.get("station_basis")
+            result={"id":f"forming-{uid}-{entry['id']}","label":"两视图配准的板面压筋",
+                    "handles":entry["handles"],"drawing_station_mm":entry["drawing_station_mm"],
+                    "side_station_mm":entry["side_station_mm"],"station_delta_mm":entry["station_delta_mm"],"station_basis":basis}
+            shape=shapes.get(f"Stay bridge {built.get(uid)}")
+            if basis in ("developed","section") and shape is not None:
+                rows=measure_forming_station(shape,source,entry,basis,len(checks)+1)
+                ok=bool(rows) and all(row["passed"] for row in rows)
+                msg="沿所选站位实测凸高、沿长度分布与板厚内材料。" if ok else "实际板面未通过所选站位的凸高、长度或保留材料检查。"
+                result.update(status="matched" if ok else "mismatch",reason=msg,measured={"checks":rows})
+            elif basis in ("developed","section"):
+                result.update(status="missing",reason="原图已选定压筋，但 STEP 中没有其宿主桥板。")
+            else:
+                result.update(status="unresolved",reason=info.get("reason") or
+                    f"展开图和剖面站位相差 {entry['station_delta_mm']:.3f} mm，尚未选择该压筋的安装站位。")
+            checks.append(result)
+    for uid,candidate in records.keys()-found:
+        checks.append(_check(f"forming-{uid}-{candidate}","桥板压筋",[],"unresolved",
+                             reason="从当前原图重新配准后没有唯一找到已记录的两视图证据。"))
+    return checks
+
+
+def _execute(dxf,folder,source_sha,feature_items,project_outline=False,unit_resolution=None):
     from collections import Counter
     import FreeCAD as App, Import
     folder=Path(folder); drawing=_read(folder/'validation.json'); plan=drawing['drawing_plan']; decision=plan['model_decision']
@@ -493,12 +783,28 @@ def _execute(dxf,folder,source_sha,feature_items):
     view=proposal.get('view_bounds'); has_view=isinstance(view,list) and len(view)==4
     if str(plan.get('source','')).lower().endswith('.dxf') and _digest(dxf)!=source_sha:
         raise ValueError('核查的 DXF 与当前源图记录不一致。')
+    projection=None
     doc=App.newDocument('SourceDrawingAudit')
     try:
         Import.insert(str(step.resolve()),doc.Name)
         objects=[obj for obj in doc.Objects if obj.TypeId=='Part::Feature' and obj.Shape.Solids]
         if not objects: raise ValueError('STEP 重新打开后没有实体。')
         cyls=_cylinders(objects); side=plan.get('side') or {}; checks=[]
+        if decision.get("workflow") and proposal.get("members"):
+            from frame_member_readback import audit_member_sections
+            checks.extend(audit_member_sections(plan,objects))
+        if proposal.get('profile_extrusions'):
+            from frame_profile_extrusions_cad import audit_profile_proposals
+            checks.extend(audit_profile_proposals(dxf,side,proposal['profile_extrusions'],objects))
+        if proposal.get('turned_parts'):
+            from frame_drawing_turns_cad import audit_turned_parts
+            checks.extend(audit_turned_parts(dxf,side,proposal['turned_parts'],objects))
+        if proposal.get('radial_drills'):
+            from frame_drawing_drills_cad import audit_drills
+            checks.extend(audit_drills(dxf,side,plan['sections'],proposal['radial_drills'],objects))
+        if proposal.get('drawn_tube_sections'):
+            from frame_drawn_tube_sections_cad import audit_drawn_sections
+            checks.extend(audit_drawn_sections(dxf,side,proposal['drawn_tube_sections'],objects,plan['sections']))
         registered=(side.get('x_sign') in (-1,1) and side.get('z_sign',1)==1 and
                     len(side.get('origin_drawing_xy') or [])==2 and bool(side.get('landmarks')) and
                     side.get('drawing_unit_to_mm',1)>0)
@@ -507,25 +813,68 @@ def _execute(dxf,folder,source_sha,feature_items):
         else:
             checks.append(_check('side-registration','侧视回投基准',[],'unresolved',
                                  action='缺少可唯一定位当前版次的侧视边界或坐标变换，无法可靠匹配原图与 STEP。'))
-        if registered and not revision and side.get('drawing_unit_to_mm',1)==1:
+        auxiliary_registered=registered and not revision and side.get('drawing_unit_to_mm',1)==1
+        if auxiliary_registered:
+            from frame_stay_end_audit import audit_stay_ends
+            checks.extend(audit_stay_ends(plan,objects,dxf=dxf))
             if feature_items is None:
-                feature_items={f'constructed-{i}':('',item) for i,item in enumerate(
-                    [*plan.get('fittings',[]),*plan.get('sections',{}).get('bridges',[])],1)}
+                feature_items={}
+                for category,items in (("bridge",plan.get("sections",{}).get("bridges",[])),("fitting",plan.get("fittings",[]))):
+                    ids=[key for key in decision.get("include_features",[]) if key.startswith(category+"-")]
+                    for i,item in enumerate(items):
+                        uid=item.get("source_feature_id") or (ids[i] if i<len(ids) else f"constructed-{category}-{i+1}")
+                        feature_items[uid]=(category,item)
             from frame_agent_evidence import drawing_snapshot
             annotation={r['handle']:r['text_excerpt'] for r in drawing_snapshot(dxf)[1] if r.get('text_excerpt')}
             reference=_rider_reference(side,objects,cyls)
+            checks.extend(_forming_checks(dxf,plan,objects,feature_items))
             for uid,(_,item) in feature_items.items():
                 checks.append(_option(uid,item,objects,cyls,side))
                 if item.get('kind')=='cable_guide':
                     checks.append(_handed_guide(uid,item,objects,cyls,side,annotation,reference))
+        else:
+            checks.append(_check('auxiliary-registration','辅助视图配准',[],'unresolved',
+                                 action='当前单位或版次缺少独立辅助视图配准，未核对该视图中的孔、板和横向位置。'))
+        evidence=side.get('evidence',{})
+        placed_axle=(registered and revision and evidence.get('revision')==proposal['revision']
+                     and evidence.get('revision_text') is not None
+                     and evidence['revision_text']==proposal.get('revision_text'))
+        if auxiliary_registered or placed_axle:
             from frame_detail_profiles import dropout_audit
             dropout=dropout_audit(dxf,side,objects)
             if dropout:
                 dropout.setdefault('id','dropout-outline'); dropout.setdefault('label','后叉片端面与孔槽回投'); dropout.setdefault('handles',[])
                 checks.append(dropout)
-        else:
-            checks.append(_check('auxiliary-registration','辅助视图配准',[],'unresolved',
-                                 action='当前单位或版次缺少独立辅助视图配准，未核对该视图中的孔、板和横向位置。'))
+                if auxiliary_registered:
+                    checks.extend(_stay_plate_checks(dxf,plan,objects,dropout))
+        if project_outline:
+            from frame_projection_compare import audit_side_projection
+            from frame_projection_holes import audit_projection_holes
+            from frame_projection_aux import audit_registered_plates
+            projection=audit_side_projection(dxf,plan,objects)
+            landmarks_ok=registered and (not revision or has_view or placed_axle)
+            measured=[]
+            if landmarks_ok:
+                measured.extend(audit_projection_holes(dxf,side,plan["sections"],objects))
+                measured.extend(audit_registered_plates(dxf,side,plan["sections"],objects,cyls,unit_resolution))
+                if not revision or has_view:
+                    from frame_eye_links_cad import audit_projected_eye_links
+                    measured.extend(audit_projected_eye_links(dxf,side,objects))
+            checks.extend(measured)
+            projection["physical_markers"]=[]
+            for item in measured:
+                point=(item.get("expected") or {}).get("center_xz_mm")
+                if point is not None:
+                    projection["physical_markers"].append({
+                        "id":item["id"],"label":item["label"],"status":item["status"],"reason":item.get("reason",""),
+                        "location_xz_mm":point,"handles":item.get("handles",[]),
+                        "view":"auxiliary" if item["id"].startswith("aux-plate-") else "side"})
+            actual=projection.get("status")
+            checks.append(_check("side-reprojection","原图与 STEP 可见轮廓双向回投",[],
+                                 "matched" if actual=="matched" else "unresolved",
+                                 reason={"review":"发现需结合视图和实体进一步核实的投影差异。",
+                                         "matched":"在本次覆盖范围和容差内，两向投影轮廓吻合。"}
+                                        .get(actual,"当前图证不足以可靠比较侧视轮廓。")))
     finally:
         App.closeDocument(doc.Name)
     if sha!=_digest(step): raise ValueError('比对时 STEP 已更新，请用当前构建重新核查。')
@@ -552,17 +901,20 @@ def _execute(dxf,folder,source_sha,feature_items):
             if facts: check['reason']='，'.join(facts)
     totals=Counter(c['status'] for c in checks)
     return dict(source_sha256=source_sha,plan_sha256=key,step_sha256=sha,decoded_dxf_sha256=_digest(dxf),
+                **({"projection_review":projection} if projection is not None else {}),
                 counts={s:totals[s] for s in ('matched','missing','mismatch','unresolved')},checks=checks,
                 scope='基于已注册的侧视和候选详图，独立重新打开 STEP 量测。轮廓投影含可见和被遮挡的边，不构成全图覆盖率。')
 
 
-def audit_drawing_step(dxf_path,model_dir,*,source_sha256,python=None,stop=None,feature_items=None):
+def audit_drawing_step(dxf_path,model_dir,*,source_sha256,python=None,stop=None,feature_items=None,
+                       project_outline=False,unit_resolution=None):
     """Run source-versus-solid checks outside the MCP process, with cancellation and a CAD timeout."""
     from build import run_cad_process
     with tempfile.TemporaryDirectory(prefix='frame-audit-') as tmp:
         job=Path(tmp)/'request.json'; result=Path(tmp)/'result.json'
         job.write_text(json.dumps({'dxf':str(Path(dxf_path).resolve()),'folder':str(Path(model_dir).resolve()),
-                                   'source_sha':source_sha256,'feature_items':feature_items},ensure_ascii=False),encoding='utf-8')
+                                   'source_sha':source_sha256,'feature_items':feature_items,
+                                   'project_outline':project_outline,'unit_resolution':unit_resolution},ensure_ascii=False),encoding='utf-8')
         run_cad_process(python or sys.executable,[Path(__file__).resolve(),job,result],stop)
         return _read(result)
 

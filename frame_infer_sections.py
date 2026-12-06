@@ -107,21 +107,28 @@ def _wire(edges):
     return points, native, [g["handle"] for g,_ in edges]
 
 
-def _dropout(path, axle):
+def _dropout(path, axle, scale=1.):
     from frame_detail_profiles import source_profiles
-    candidates=source_profiles(path,axle)
+    candidates=source_profiles(path,axle,geometry_scale=scale)
     return candidates[0] if len(candidates)==1 else None
 
 
-def _read_annotations(path, unit_info=None):
+def _metric_geometry(row,scale):
+    return {**row,**{key:[value*scale for value in row[key]]
+                     for key in ("start_xy","end_xy","center_xy","cos_axis_xy","sin_axis_xy","bounds_xy") if key in row}}
+
+
+def _read_annotations(path, unit_info=None, *, geometry_scale=1.):
     with Path(path).open("rb") as stream:
         top,blocks,header = _geometry_layout(stream)
     dims,texts,raw = [],[],[]
     encoding = _header_encoding(header)
     code=int(header.get("$INSUNITS",0))
     resolved_mm=(unit_info is not None and unit_info.get("status")=="resolved"
-                 and unit_info.get("unit")=="mm" and unit_info.get("source") in ("drawing_note","user_confirmed"))
-    if code!=4 and not (code==0 and resolved_mm):
+                 and unit_info.get("unit")=="mm" and unit_info.get("source") in ("drawing_note","user_confirmed","placed_block_units"))
+    physical_conversion=(unit_info and unit_info.get("status")=="resolved" and geometry_scale!=1.
+                         and geometry_scale==unit_info.get("mm_per_unit"))
+    if code!=4 and not (code==0 and resolved_mm) and not physical_conversion:
         raise ValueError("横截面提取需要图纸明确采用毫米单位。")
     # Dimension group 42 is measured in a block's local coordinates. Accept it
     # only when lengths in that instance agree with WCS millimetres. A scaled
@@ -156,27 +163,32 @@ def _read_annotations(path, unit_info=None):
             d["label"] = _clean(d["label_override"])
             for k in ("definition_xy","extension1_xy","extension2_xy"):
                 if d[k] is not None:
-                    d[k]=list(_point(matrix,*d[k]))
+                    d[k]=[v*geometry_scale for v in _point(matrix,*d[k])]
             d["scope"]=scope
             if d["measurement"] is not None:
+                if d["type"] not in ("angular","angular_3point"):
+                    d["measurement"]*=geometry_scale
                 dims.append(d)
         elif kind in (b"MTEXT",b"TEXT"):
             if _xy(rec) is not None:
                 texts.append((_clean(_display(rec.get(3,b"")+rec.get(1,b""),encoding,512)),
-                              _point(matrix,*_xy(rec)),_display(rec.get(5,b""),encoding)))
+                              tuple(v*geometry_scale for v in _point(matrix,*_xy(rec))),_display(rec.get(5,b""),encoding)))
         elif kind in (b"LINE",b"ARC",b"CIRCLE",b"LWPOLYLINE"):
             try:
                 for row in _feature_rows(kind,rec,matrix,encoding):
+                    if geometry_scale!=1.:
+                        row=_metric_geometry(row,geometry_scale)
                     line_style=" ".join(_display(rec.get(k,b""),encoding).upper() for k in (6,8))
                     centerline=any(mark in line_style for mark in ("CENTER","CENTRE","ISO04W","中心"))
                     raw.append(dict(row, handle=_display(rec.get(5,b""),encoding),type=kind.decode(),
-                                    centerline=centerline,scope=scope))
+                                    centerline=centerline,scope=scope,
+                                    annotation_edge=bool(re.search(r'DIMENSION|ANNOTATION|CENTER|CENTRE|HIDDEN|尺寸|标注|輔助|辅助',line_style))))
             except (ValueError,KeyError):
                 pass
     return dims,texts,raw
 
 
-def _shell_width(dims, raw, outer_diameter):
+def _shell_width(dims, raw, outer_diameter, *, all_views=False):
     """Cross-check orthogonal OD/width annotations against both end-face outlines."""
     if outer_diameter is None:
         return None
@@ -199,65 +211,168 @@ def _shell_width(dims, raw, outer_diameter):
                 p=[pa[i]+shift[i] for i in range(2)]
                 q=[pb[i]+shift[i] for i in range(2)]
                 for g in raw:
-                    if g["type"]!="LINE" or g["centerline"] or g["scope"][:len(od["scope"])]!=od["scope"]: continue
+                    if (g["type"]!="LINE" or g["centerline"] or g.get("annotation_edge")
+                            or g["scope"][:len(od["scope"])]!=od["scope"]):continue
                     a,b=g["start_xy"],g["end_xy"]
                     error=min(max(math.dist(a,p),math.dist(b,q)),max(math.dist(a,q),math.dist(b,p)))
                     if error<.45:
                         faces.append(g)
                         break
-            if len(faces)!=2: continue
+            if len(faces)!=2 or faces[0]["scope"]!=faces[1]["scope"]:continue
             direction=_unit(_sub(faces[0]["end_xy"],faces[0]["start_xy"]))
             sep=_sub(faces[1]["start_xy"],faces[0]["start_xy"])
             observed=abs(direction[0]*sep[1]-direction[1]*sep[0])
             if abs(observed-width["measurement"])>.25: continue
             owners=[item[0] for f in faces for item in f["scope"]]
             handles=list(dict.fromkeys([od["handle"],width["handle"],*owners,*(g["handle"] for g in faces)]))
-            candidates.append((width["measurement"],handles,observed))
+            candidates.append((width["measurement"],handles,observed,width,faces[0]["scope"]))
+    if all_views:return candidates
     if candidates and max(c[0] for c in candidates)-min(c[0] for c in candidates)<.25:
-        return candidates[0]
+        return candidates[0][:3]
     return None
 
 
+def _plate_edges(point,n,sign,lines,dims,scope):
+    """Intersect the extension point with a finite inner edge, then establish
+    the outer edge and thickness on this same physical plate instance."""
+    longitudinal=(-n[1],n[0])
+    def local(p):
+        v=_sub(p,point)
+        return _dot(v,longitudinal),sign*_dot(v,n)
+    rails=[]
+    for g in lines:
+        if g["scope"][:len(scope)]!=scope:continue
+        a,b=local(g["start_xy"]),local(g["end_xy"])
+        low,high=sorted((a[0],b[0]))
+        if low>.22 or high<-.22 or high-low<15 or abs(a[1]-b[1])>.3:continue
+        rails.append((g,low,high,(a[1]+b[1])/2))
+    hits=[]
+    for inner,lo,hi,zero in rails:
+        if abs(zero)>.18:continue
+        for outer,olo,ohi,t in rails:
+            if outer["scope"]!=inner["scope"] or not 1<t<12:continue
+            low,high=max(lo,olo),min(hi,ohi)
+            if high-low<15:continue
+            witnesses=[]
+            for cap in lines:
+                if cap["scope"]!=inner["scope"]:continue
+                a,b=sorted([local(cap["start_xy"]),local(cap["end_xy"])],key=lambda p:p[1])
+                if (abs(a[0]-b[0])<.2 and abs(a[1])<.22 and abs(b[1]-t)<.22 and
+                    low-.3<=a[0]<=high+.3 and
+                    min(abs(a[0]-lo),abs(a[0]-hi),abs(b[0]-olo),abs(b[0]-ohi))<.35):
+                    witnesses.append(cap["handle"])
+            dimensions=[]
+            for d in dims:
+                if d["scope"] not in (scope,inner["scope"]) or abs(d["measurement"]-t)>.12:continue
+                p,q=d["extension1_xy"],d["extension2_xy"]
+                if not p or not q:continue
+                a,b=sorted([local(p),local(q)],key=lambda p:p[1])
+                if abs(a[1])<.15 and abs(b[1]-t)<.15 and abs(a[0]-b[0])<.15 and low-.2<=a[0]<=high+.2:
+                    dimensions.append((d["handle"],"dimension",d["scope"]))
+            if not witnesses and not dimensions:continue
+            # If both directions extend the same distance, the longitudinal
+            # direction remains undefined and must not register a stay route.
+            sense=1 if hi>-lo+1 else -1 if -lo>hi+1 else 0
+            if not sense:continue
+            handles=list(dict.fromkeys([*[d[0] for d in dimensions],*witnesses,inner["handle"],outer["handle"]]))
+            direct=dimensions+[(h,"length",inner["scope"]) for h in witnesses]
+            hits.append((round(t,3),sense,inner["scope"],handles,direct))
+    if hits:return hits
+    # A dimension anchored exactly on a corner needs no extrapolation: the
+    # transverse closing edge itself is a direct measurement of plate thickness.
+    for inner,lo,hi,zero in rails:
+        if abs(zero)>.18 or min(abs(lo),abs(hi))>.2:continue
+        sense=1 if hi>-lo else -1
+        for cap in lines:
+            if cap["scope"]!=inner["scope"]:continue
+            a,b=sorted([local(cap["start_xy"]),local(cap["end_xy"])],key=lambda p:p[1])
+            if max(abs(a[0]),abs(b[0]),abs(a[1]))>.18 or not 1<b[1]<12:continue
+            hits.append((round(b[1],3),sense,inner["scope"],[cap["handle"],inner["handle"]],
+                         [(cap["handle"],"length",inner["scope"])]))
+    return hits
+
+
 def _projection_views(dims,raw):
-    # Both inner plate edges terminate on matching short edges in the transverse
-    # direction and long plate edges perpendicular to it. This also distinguishes
-    # wheel spacing from unrelated dimensions with the same nominal magnitude.
-    lines = [g for g in raw if "center_xy" not in g]
-    views = []
+    lines=[g for g in raw if "center_xy" not in g and not g.get("centerline") and not g.get("annotation_edge")]
+    views=[]
     for d in dims:
-        a,b = d["extension1_xy"],d["extension2_xy"]
-        if not a or not b or not 55<d["measurement"]<220:
-            continue
-        n = _unit(_sub(a,b))
-        if abs(math.dist(a,b)-d["measurement"])>.2:
-            continue
-        matches = []
-        for i,p in enumerate((a,b)):
-            ends,plates = [],[]
-            for g in lines:
-                if g["scope"][:len(d["scope"])]!=d["scope"]: continue
-                start,end = g["start_xy"],g["end_xy"]
-                far = (end if math.dist(start,p)<.2 else start if math.dist(end,p)<.2 else None)
-                if far is None: continue
-                span = _sub(far,p)
-                length = math.hypot(*span)
-                direction = _unit(span)
-                if 1<length<12 and _dot(direction,n)*(1 if i==0 else -1)>.996:
-                    ends.append((length,g["handle"]))
-                if length>15 and abs(_dot(direction,n))<.04:
-                    plates.append((length,direction,g["handle"]))
-            if ends and plates:
-                matches.append((min(ends),max(plates)))
-        if len(matches)!=2 or abs(matches[0][0][0]-matches[1][0][0])>.3:
-            continue
-        l = matches[0][1][1]
-        if _dot(l,matches[1][1][1])<.99:
-            continue
-        views.append({"origin":_mid(a,b),"n":n,"l":l,"gap":d["measurement"],"scope":d["scope"],
-                      "thickness":round(median(m[0][0] for m in matches),4),
-                      "handles":[d["handle"],*(m[0][1] for m in matches),*(m[1][2] for m in matches),
-                                 *(part[0] for part in d["scope"])]})
+        a,b=d["extension1_xy"],d["extension2_xy"]
+        if not a or not b or not 55<d["measurement"]<220 or abs(math.dist(a,b)-d["measurement"])>.2:continue
+        n=_unit(_sub(a,b)); scope=d["scope"]
+        left=_plate_edges(a,n,1,lines,dims,scope)
+        if not left:continue
+        right=_plate_edges(b,n,-1,lines,dims,scope)
+        pairs=[(p,q) for p in left for q in right if abs(p[0]-q[0])<.2 and p[1]==q[1]
+               and (p[2]==q[2] or p[2][:-1]==q[2][:-1] and len(p[2])==len(q[2]))]
+        if not pairs:continue
+        # Equal-thickness duplicate edges are common in exploded stock drawings.
+        # Multiple different plate widths or scopes at this station are ambiguous.
+        keys={(round((p[0]+q[0])/2,2),p[1],p[2],q[2]) for p,q in pairs}
+        if len(keys)!=1:continue
+        p,q=pairs[0];l=(-n[1]*p[1],n[0]*p[1])
+        hs=list(dict.fromkeys([d["handle"],*p[3],*q[3],*[t[0] for t in (*p[2],*q[2])]]))
+        views.append({"origin":_mid(a,b),"n":n,"l":l,"gap":d["measurement"],"scope":scope,
+                      "thickness":round((p[0]+q[0])/2,4),"handles":hs,
+                      "plate_scopes":[p[2],q[2]],"thickness_direct":sorted(set(p[4]+q[4]),key=lambda r:(r[1]!="dimension",r[0],r[2]))})
     return views
+
+
+def _slot_stations(dims,raw):
+    """A diameter-matched axle witness touches both parallel dimensioned slot flanks."""
+    circles=[g for g in raw if g["type"]=="CIRCLE"]
+    lines=[g for g in raw if "center_xy" not in g and not g.get("centerline") and not g.get("annotation_edge")]
+    for d in dims:
+        a,b=d["extension1_xy"],d["extension2_xy"]; w=d["measurement"]
+        if not a or not b or not 4<w<18 or abs(math.dist(a,b)-w)>.15:continue
+        n=_unit(_sub(b,a)); mid=_mid(a,b)
+        for disk in circles:
+            center=disk["center_xy"]; scope=disk["scope"]
+            if (scope[:len(d["scope"])]!=d["scope"] or abs(2*_circle_radius(disk)-w)>.25 or
+                abs(_dot(_sub(center,mid),n))>.15 or math.dist(center,mid)>2*w):continue
+            hs=[]
+            for pt in (a,b):
+                flank=[l for l in lines if l["scope"]==scope and _dist_segment(pt,l["start_xy"],l["end_xy"])<.15 and
+                       abs(_dot(_unit(_sub(l["end_xy"],l["start_xy"])),n))<.02 and
+                       math.dist(l["start_xy"],l["end_xy"])>w and
+                       abs(_dist_segment(center,l["start_xy"],l["end_xy"])-w/2)<.2]
+                if len(flank)==1:hs.append(flank[0]["handle"])
+            if len(hs)!=2 or hs[0]==hs[1]:continue
+            yield dict(value_mm=w,handle=d["handle"],center_xy=center,scope=scope,reference_scope=d["scope"],
+                       handles=list(dict.fromkeys([d["handle"],disk["handle"],*hs,*[k[0] for k in scope]])))
+
+
+def projection_dimension_choices(path,unit_info=None):
+    """Return independent measured auxiliary-view candidates before model submission."""
+    dims,_,raw=_read_annotations(path,unit_info)
+    dims=[d for d in dims if d["extension1_xy"] and d["extension2_xy"]]
+    rows=[]
+    for view in _projection_views(dims,raw):
+        direct=view["thickness_direct"][0]
+        for kind,key,ref in (("rear_spacing","gap",(view["handles"][0],"dimension",view["scope"])),
+                             ("dropout_thickness","thickness",direct)):
+            rows.append(dict(kind=kind,value_mm=view[key],handle=ref[0],measure=ref[1],reference_scope=ref[2],
+                             handles=view["handles"],scope=view["plate_scopes"],center_xy=view["origin"],
+                             reason="横向标注分别落在两板内侧，两边的封边或厚度标注独立支持相同板厚。"))
+    for diameter in sorted({d["measurement"] for d in dims if d["label"].startswith("Ø") and 20<d["measurement"]<90}):
+        for value,handles,observed,width,scope in _shell_width(dims,raw,diameter,all_views=True):
+            rows.append(dict(kind="bb_width",value_mm=value,handle=width["handle"],handles=handles,
+                             scope=scope,reference_scope=width["scope"],measure="dimension",center_xy=_mid(width["extension1_xy"],width["extension2_xy"]),
+                             perpendicular_od_mm=diameter,measured_spacing_mm=round(observed,5),
+                             reason="垂直的直径和宽度标注共享角点，实测两端面间距相符。请与选定五通中心处的外圆直径配对。"))
+    for slot in _slot_stations(dims,raw):
+        rows.append(dict(kind="dropout_slot",measure="dimension",**slot,reason="标注落在平行槽壁上，同一实例内的轴圆与两壁相切。须与选定后轴位置一致。"))
+    if rows:
+        from frame_agent_evidence import drawing_snapshot
+        by_ref={}
+        for g in drawing_snapshot(path)[1]:
+            scope=tuple((p["handle"],p.get("row",0),p.get("column",0)) for p in g.get("insert_path",[]))
+            by_ref.setdefault((g["handle"],scope),set()).add(g.get("occurrence",0))
+        for row in rows:
+            exact=by_ref.get((row["handle"],row["reference_scope"]),set())
+            if len(exact)==1:
+                row["occurrence"]=next(iter(exact))
+                row["reference"]={"handle":row["handle"],"occurrence":row["occurrence"],"measure":row["measure"]}
+    return dict(measurements=rows)
 
 
 def _transverse(view,raw,back,front):
@@ -346,8 +461,9 @@ def _brake_bridge(view,raw,back,front,axle,bb,x_sign):
 
 def infer_sections(dxf_path, side=None, *, unit_info=None):
     """Return measured values, provenance, optional slot contours and unfolded stay widths."""
-    dims,texts,raw=_read_annotations(dxf_path,unit_info)
     side=side or {}
+    scale=side.get("drawing_unit_to_mm",1.)
+    dims,texts,raw=_read_annotations(dxf_path,unit_info,geometry_scale=scale)
     values,evidence,sections,assumptions={}, {}, {}, []
     def record(key,value,method,handles,source):
         values[key]=round(float(value),5)
@@ -360,13 +476,15 @@ def infer_sections(dxf_path, side=None, *, unit_info=None):
     for d in dims:
         m=re.search(r"Ø\s*(\d+(?:\.\d+)?)\s*[*×x]\s*Ø\s*(\d+(?:\.\d+)?)\s*[*×x]\s*(<>|\d+(?:\.\d+)?)",d["label"],re.I)
         if m:
-            inner,outer=sorted((float(m[1]),float(m[2])))
+            inner,outer=sorted((float(m[1])*scale,float(m[2])*scale))
             if 15<=inner<outer<=90 and 30<d["measurement"]<350:
-                for key,value in (("head_od",outer),("head_id",inner),("head_length",d["measurement"] if m[3]=="<>" else float(m[3]))):
+                for key,value in (("head_od",outer),("head_id",inner),("head_length",d["measurement"] if m[3]=="<>" else float(m[3])*scale)):
                     record(key,value,"dimension",[d["handle"]],d["label"])
                 head=_mid(d["extension1_xy"],d["extension2_xy"])
                 break
     bb=side.get("origin_drawing_xy")
+    if bb and scale!=1.:
+        bb=[v*scale for v in bb]
     landmarks=side.get("landmarks",{})
     direction=side.get("x_sign",1)
     def world(p):
@@ -376,13 +494,19 @@ def infer_sections(dxf_path, side=None, *, unit_info=None):
         rc=next((d for d in dims if re.search(r"\bRC\s*=",d["label"],re.I) and d["extension1_xy"] and d["extension2_xy"]),None)
         if rc: bb,axle=sorted((rc["extension1_xy"],rc["extension2_xy"]),key=lambda p:math.dist(head,p))
     if not bb or not axle: raise ValueError("未定位五通和后轴，无法建立横向配准。")
-    rings=sorted((_circle_radius(g),g["handle"]) for g in _around(dxf_path,bb)
+    source_rings=raw if scale!=1. else _around(dxf_path,bb)
+    rings=sorted((_circle_radius(g),g["handle"]) for g in source_rings
                  if g["type"]=="CIRCLE" and math.dist(g["center_xy"],bb)<.8 and 10<_circle_radius(g)<40)
     pair=next(((p,q) for p,q in combinations(rings,2) if .6<q[0]-p[0]<7),None)
     if pair:
         for key,(r,h) in zip(("bb_id","bb_od"),pair):
             record(key,2*r,"geometry",[h],"五通基准中心的嵌套同心圆")
     label_dims=[d for d in dims if d["extension1_xy"] and d["extension2_xy"]]
+    selected=side.get("dimensions",{}).get("bb_od")
+    witnessed=[(r,h) for r,h in rings if selected is not None and abs(2*r-selected)<.12]
+    if witnessed and "bb_od" not in values:
+        record("bb_od",2*witnessed[0][0],"model_selected_geometry",[h for _,h in witnessed],
+               "模型选定的外径与五通基准处的同心实测外圆吻合。")
     shell=_shell_width(label_dims,raw,values.get("bb_od"))
     if shell:
         width,handles,observed=shell
@@ -401,13 +525,13 @@ def infer_sections(dxf_path, side=None, *, unit_info=None):
         m=re.search(r"Ø\s*(\d+(?:\.\d+)?)\s*[*×x]\s*(\d+(?:\.\d+)?)\s*T",label,re.I)
         if m:
             oval=re.search(r"OVAL\s*\(?\s*(\d+(?:\.\d+)?)\s*[*×x]\s*(\d+(?:\.\d+)?)",label,re.I)
-            diam,wall=float(m[1]),float(m[2])
-            hgt,wid=sorted(map(float,oval.groups()),reverse=True) if oval else (diam,diam)
+            diam,wall=float(m[1])*scale,float(m[2])*scale
+            hgt,wid=sorted((float(v)*scale for v in oval.groups()),reverse=True) if oval else (diam,diam)
             materials.append((anchor,diam,hgt,wid,wall,h,label))
         ream=re.search(r"(?:铰孔|鉸孔)\s*Ø\s*(\d+(?:\.\d+)?)\s*[*×x]\s*(\d+(?:\.\d+)?)",label,re.I)
         if ream:
-            record('seat_ream_dia',ream[1],"text",[h],label)
-            record('seat_ream_depth',ream[2],"text",[h],label)
+            record('seat_ream_dia',float(ream[1])*scale,"text",[h],label)
+            record('seat_ream_depth',float(ream[2])*scale,"text",[h],label)
     if seat and materials:
         anchor,diam,hgt,wid,wall,h,label=min(materials,key=lambda v:_dist_segment(v[0],bb,seat))
         if _dist_segment(anchor,bb,seat)<50:
@@ -423,7 +547,7 @@ def infer_sections(dxf_path, side=None, *, unit_info=None):
                 if _dist_segment(anchor,axle,front)<45:
                     sections[role]={"height":hgt,"width":wid,"wall":wall,"od":diam,"handles":[h],
                                     "method":"text_near_axis","source_text":label}
-    profile=_dropout(dxf_path,axle)
+    profile=_dropout(dxf_path,axle,scale)
     if profile:
         record("dropout_slot",profile["axle_mark_diameter"],"geometry",[profile["axle_handle"]],"轴槽内的后轴定位圆直径")
         slot=[d for d in label_dims if 4<d["measurement"]<18 and
@@ -434,13 +558,20 @@ def infer_sections(dxf_path, side=None, *, unit_info=None):
                 record("dropout_slot_annotation",d["measurement"],"dimension",[d["handle"]],"侧视开口宽度标注")
                 if abs(d["measurement"]-values['dropout_slot'])>.05:
                     assumptions.append(f"图面轴槽标注 {d['measurement']:.2f} mm 与叉片块轴心圆 {values['dropout_slot']:.2f} mm 有差异，轮廓采用块内原曲线。")
+    if not profile:
+        slots=[s for s in _slot_stations(label_dims,raw) if math.dist(s["center_xy"],axle)<.3]
+        if len(slots)==1:
+            s=slots[0]
+            record("dropout_slot",s["value_mm"],"dimension_and_contours",s["handles"],
+                   "后轴基准圆与被宽度标注定位的两条平行槽壁相切。")
     views=_projection_views(dims,raw)
     paths={}
     bridges=[]
-    if views and max(v["gap"] for v in views)-min(v["gap"] for v in views)<.3:
+    if (views and max(v["gap"] for v in views)-min(v["gap"] for v in views)<.3
+            and max(v["thickness"] for v in views)-min(v["thickness"] for v in views)<.2):
         v=views[0]
         record("rear_spacing",v["gap"],"dimension", [q["handles"][0] for q in views],"连接两片后叉片内侧边缘的横向尺寸")
-        record("dropout_thickness",v["thickness"],"geometry",v["handles"][1:3],"开档尺寸两端处的侧边厚度")
+        record("dropout_thickness",v["thickness"],"geometry",v["handles"],"开档尺寸两端处的同站位内外侧边、端部封边或板厚标注")
         for v in views:
             ends={"chainstay":bb}
             if seat: ends["seatstay"]=seat
@@ -455,8 +586,13 @@ def infer_sections(dxf_path, side=None, *, unit_info=None):
             if role=="seatstay":
                 bridge=_brake_bridge(v,raw,back,front,axle,bb,direction)
                 if bridge: bridges.append(bridge)
+    from frame_stay_end_sections import infer_stay_ends, taper_annotations
+    taper_notes=taper_annotations(dxf_path) if scale==1. else []
+    stay_ends=infer_stay_ends({**side,"origin_drawing_xy":bb},raw,views,taper_notes)
+    for role,section in stay_ends.items():
+        assumptions.append(f"{role}："+section["assumption"])
     for key,val in (("bb_width",68),("bb_od",45),("bb_id",40),("dropout_thickness",4),
                     ("dropout_slot",10),("rear_spacing",120),("seat_od",28.6),("seat_wall",1.5)):
         assign(key,val)
-    return {"values":values,"evidence":evidence,"sections":sections,"transverse_paths":paths,"bridges":bridges,
+    return {"values":values,"evidence":evidence,"sections":sections,"transverse_paths":paths,"stay_ends":stay_ends,"bridges":bridges,
             "dropout_profile":profile,"assumptions":assumptions}
