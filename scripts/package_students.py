@@ -11,12 +11,14 @@ OUTPUT = ROOT / "student-release"
 STAGING = OUTPUT / "repository"
 ARCHIVE = OUTPUT / "FrameWorkbench-Students-Windows.zip"
 
-# Each entry is reviewed for publication. Teacher drawings, saved workspaces,
-# local credentials and installed npm dependencies live outside this list.
+# Each entry is reviewed for publication. Local workspaces, saved sessions,
+# credentials and installed npm dependencies live outside this list.
 FILES = """
 .gitignore .gitattributes README.md THIRD_PARTY_NOTICES.md
 Setup-Workbench.cmd Check-CAD.cmd FrameWorkbench.exe OpenParametricFrame.FCMacro
-build.py cad_kernel.py dwg_import.py freecad_parametric_cli.py
+build.py cad_kernel.py dwg_import.py freecad_parametric_cli.py freecad_parametric.py
+model_es.py model_mtb.py model_swka.py model_swkb.py catalog_live_geometry.py
+drawing_index.json drawing_fingerprints.json
 frame_agent_evidence.py frame_point_relations.py frame_agent_plan.py frame_agent_tools.py frame_app.py
 frame_assistant.py frame_cad_doctor.py frame_cad_tools.py frame_choice_tools.py
 frame_detail_audit.py frame_detail_inventory.py frame_detail_joints.py
@@ -57,11 +59,25 @@ qa/test_frame_projection_compare.py qa/test_frame_projection_edges.py qa/test_fr
 qa/test_frame_projection_view.py qa/test_frame_projection_aux.py
 qa/test_frame_units.py
 qa/test_frame_eye_links.py qa/test_frame_eye_mounts.py qa/test_frame_pivot_carriers.py qa/test_frame_paired_guides.py
+example/*.dwg models/*/*.json models/*/*.png
 """.split()
 
 
+def _expand(pattern):
+    """Resolve a release entry: a plain path, or a glob such as ``example/*.dwg``."""
+    if not any(ch in pattern for ch in "*?["):
+        return [Path(pattern)]
+    matched = sorted((p.relative_to(ROOT) for p in ROOT.glob(pattern) if p.is_file()),
+                     key=lambda p: p.as_posix())
+    if not matched:
+        raise SystemExit(f"Release pattern matched nothing: {pattern}")
+    return matched
+
+
 def build():
-    paths = {Path(name) for name in FILES}
+    paths = set()
+    for name in FILES:
+        paths.update(_expand(name))
     missing = sorted(str(p) for p in paths if not (ROOT / p).is_file())
     if missing:
         raise SystemExit("Missing release inputs: " + ", ".join(missing))

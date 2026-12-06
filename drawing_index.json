@@ -1,0 +1,444 @@
+{
+  "source_files": [
+    {
+      "file": "ES-CTC-24237+071-1534.dwg",
+      "model_id": "ES-CTC-24237",
+      "version": "AC1018",
+      "format": "AutoCAD 2004",
+      "sha256": "aa8e9394797f237fe2da8bf73c79674b03e20dc9c01ab1e798193c4cbe49f4cb",
+      "size_bytes": 3145030
+    },
+    {
+      "file": "FRS-MTB-241222.dwg",
+      "model_id": "FRS-MTB-241222",
+      "version": "AC1018",
+      "format": "AutoCAD 2004",
+      "sha256": "32f70ffba09f3e43d39fff6ca10627ac39d5aae5b25c457b48934fbedc0442c1",
+      "size_bytes": 3698771
+    },
+    {
+      "file": "FRS-MTB-241765.dwg",
+      "model_id": "FRS-MTB-241765",
+      "version": "AC1018",
+      "format": "AutoCAD 2004",
+      "sha256": "f9e285286711c74da25ecad66f3ba52fb418a44a233dcff86a2121a1c56d9586",
+      "size_bytes": 1445943
+    },
+    {
+      "file": "FRS-SWK-120204+全包 (1).dwg",
+      "model_id": "FRS-SWK-120204",
+      "version": "AC1015",
+      "format": "AutoCAD 2000",
+      "sha256": "6bfd9ed996505b38ce765a74e8b0b19b090065e17a2b51fb070d314bfe925a63",
+      "size_bytes": 1116891
+    },
+    {
+      "file": "FRS-SWK-120204+全包.dwg",
+      "model_id": "FRS-SWK-120204",
+      "version": "AC1015",
+      "format": "AutoCAD 2000",
+      "sha256": "6bfd9ed996505b38ce765a74e8b0b19b090065e17a2b51fb070d314bfe925a63",
+      "size_bytes": 1116891
+    },
+    {
+      "file": "FRS-SWK-120784.dwg",
+      "model_id": "FRS-SWK-120784",
+      "version": "AC1018",
+      "format": "AutoCAD 2004",
+      "sha256": "1da21b158fe3e3cf420bd798cbb6bdc3b4646e04cfa04da71bb1b4fb48a974b6",
+      "size_bytes": 277413
+    },
+    {
+      "file": "FRS-SWK-160429.dwg",
+      "model_id": "FRS-SWK-160429",
+      "version": "AC1018",
+      "format": "AutoCAD 2004",
+      "sha256": "824d2398d1dbf6bea82fd6f5bd71b7472380eea53c8faf0566b63453fbf091a0",
+      "size_bytes": 783537
+    },
+    {
+      "file": "FRS-SWK-160450+双圆夹器小轴心 (1).dwg",
+      "model_id": "FRS-SWK-160450",
+      "version": "AC1015",
+      "format": "AutoCAD 2000",
+      "sha256": "404019a2e4530a1a0f8b8b68ea06843b1ad37872662b78462b4373e06e0814a0",
+      "size_bytes": 518493
+    },
+    {
+      "file": "FRS-SWK-160450+双圆夹器小轴心.dwg",
+      "model_id": "FRS-SWK-160450",
+      "version": "AC1015",
+      "format": "AutoCAD 2000",
+      "sha256": "404019a2e4530a1a0f8b8b68ea06843b1ad37872662b78462b4373e06e0814a0",
+      "size_bytes": 518493
+    },
+    {
+      "file": "FRS-SWK-180435+双圆夹器活飞.dwg",
+      "model_id": "FRS-SWK-180435",
+      "version": "AC1018",
+      "format": "AutoCAD 2004",
+      "sha256": "c492e75b7edff985d0166ba449b6e5c6d85c51892334f4c07d892be0daad478c",
+      "size_bytes": 3912072
+    }
+  ],
+  "drawings": [
+    {
+      "id": "ES-CTC-24237",
+      "units_code": 0,
+      "origin_dwg_xy_mm": [
+        109404.845,
+        -38891.735
+      ],
+      "model_to_dwg": "drawing x = model x + origin[0], drawing y = model z + origin[1]",
+      "dxf": "ES-CTC-24237+071-1534.dxf",
+      "dxf_writer": "Autodesk RealDWG 2024 (Creo 11), ACAD2018",
+      "entity_counts": {
+        "ARC": 47,
+        "CIRCLE": 14,
+        "DIMENSION": 80,
+        "ELLIPSE": 1,
+        "INSERT": 32,
+        "LINE": 140,
+        "MTEXT": 27,
+        "SPLINE": 1,
+        "TEXT": 2
+      },
+      "modelspace_entities": 344,
+      "named_blocks": 2183,
+      "layer_count": 188,
+      "sheets": {
+        "drawing": {
+          "png": "drawing.png",
+          "width": 4100,
+          "height": 2849,
+          "cad_box_mm": [
+            108770.4564281592,
+            -39170.21412372147,
+            110042.8383628551,
+            -38292.9158552616
+          ],
+          "margin_fraction": 0.009
+        }
+      }
+    },
+    {
+      "id": "FRS-MTB-241222",
+      "units_code": 0,
+      "origin_dwg_xy_mm": [
+        108784.7666566348,
+        -45551.38532538411
+      ],
+      "model_to_dwg": "drawing x = model x + origin[0], drawing y = model z + origin[1]",
+      "dxf": "FRS-MTB-241222.dxf",
+      "dxf_writer": "Autodesk RealDWG 2024 (Creo 11), ACAD2018",
+      "entity_counts": {
+        "ARC": 40,
+        "CIRCLE": 7,
+        "DIMENSION": 80,
+        "ELLIPSE": 2,
+        "INSERT": 35,
+        "LINE": 131,
+        "MTEXT": 26,
+        "SPLINE": 14
+      },
+      "modelspace_entities": 335,
+      "named_blocks": 2482,
+      "layer_count": 194,
+      "sheets": {
+        "drawing": {
+          "png": "drawing.png",
+          "width": 4100,
+          "height": 2921,
+          "cad_box_mm": [
+            108186.7530664748,
+            -45798.63414014565,
+            109375.7530664748,
+            -44957.63414014565
+          ],
+          "margin_fraction": 0.009
+        }
+      }
+    },
+    {
+      "id": "FRS-MTB-241765",
+      "units_code": 4,
+      "origin_dwg_xy_mm": [
+        1336.095521786755,
+        697.751378419384
+      ],
+      "model_to_dwg": "drawing x = model x + origin[0], drawing y = model z + origin[1]",
+      "dxf": "FRS-MTB-241765.dxf",
+      "dxf_writer": "Autodesk RealDWG 2024 (Creo 11), ACAD2018",
+      "entity_counts": {
+        "ACAD_TABLE": 1,
+        "ARC": 32,
+        "CIRCLE": 8,
+        "DIMENSION": 86,
+        "ELLIPSE": 2,
+        "INSERT": 25,
+        "LEADER": 1,
+        "LINE": 127,
+        "LWPOLYLINE": 1,
+        "MTEXT": 16,
+        "SPLINE": 6,
+        "TEXT": 1
+      },
+      "modelspace_entities": 306,
+      "named_blocks": 226,
+      "layer_count": 44,
+      "sheets": {
+        "drawing": {
+          "png": "drawing.png",
+          "width": 4100,
+          "height": 2921,
+          "cad_box_mm": [
+            649.3821899130457,
+            365.1963417631588,
+            1957.2821899130458,
+            1290.2963417631588
+          ],
+          "margin_fraction": 0.009
+        }
+      }
+    },
+    {
+      "id": "FRS-SWK-120204",
+      "units_code": 4,
+      "origin_dwg_xy_mm": [
+        14696.09,
+        -3435.3
+      ],
+      "model_to_dwg": "drawing x = model x + origin[0], drawing y = model z + origin[1]",
+      "dxf": "FRS-SWK-120204+全包.dxf",
+      "dxf_writer": "Autodesk RealDWG 2024 (Creo 11), ACAD2018",
+      "entity_counts": {
+        "ARC": 105,
+        "CIRCLE": 6,
+        "DIMENSION": 174,
+        "ELLIPSE": 6,
+        "INSERT": 27,
+        "LEADER": 5,
+        "LINE": 463,
+        "MTEXT": 35,
+        "POINT": 3,
+        "SPLINE": 3,
+        "TEXT": 21
+      },
+      "modelspace_entities": 848,
+      "named_blocks": 543,
+      "layer_count": 32,
+      "sheets": {
+        "drawing": {
+          "png": "drawing.png",
+          "width": 6500,
+          "height": 1488,
+          "cad_box_mm": [
+            12262.9766185055,
+            -3711.38434475377,
+            15101.25707660949,
+            -3100.717230243538
+          ],
+          "margin_fraction": 0.009
+        },
+        "drawing-1": {
+          "png": "drawing-1.png",
+          "width": 4100,
+          "height": 2917,
+          "cad_box_mm": [
+            12262.9766185055,
+            -3694.717230243538,
+            13103.9766185055,
+            -3100.717230243538
+          ],
+          "margin_fraction": 0.009
+        },
+        "drawing-2": {
+          "png": "drawing-2.png",
+          "width": 4100,
+          "height": 2917,
+          "cad_box_mm": [
+            13275.53022771852,
+            -3711.38434475377,
+            14116.53022771852,
+            -3117.38434475377
+          ],
+          "margin_fraction": 0.009
+        },
+        "drawing-3": {
+          "png": "drawing-3.png",
+          "width": 4100,
+          "height": 2917,
+          "cad_box_mm": [
+            14260.25707660949,
+            -3711.194816139695,
+            15101.25707660949,
+            -3117.194816139695
+          ],
+          "margin_fraction": 0.009
+        }
+      }
+    },
+    {
+      "id": "FRS-SWK-120784",
+      "units_code": 4,
+      "origin_dwg_xy_mm": [
+        9704.25287575054,
+        -2211.15177229737
+      ],
+      "model_to_dwg": "drawing x = model x + origin[0], drawing y = model z + origin[1]",
+      "dxf": "FRS-SWK-120784.dxf",
+      "dxf_writer": "Autodesk RealDWG 2024 (Creo 11), ACAD2018",
+      "entity_counts": {
+        "ARC": 32,
+        "CIRCLE": 5,
+        "DIMENSION": 47,
+        "ELLIPSE": 4,
+        "INSERT": 9,
+        "LEADER": 2,
+        "LINE": 149,
+        "MTEXT": 12,
+        "POINT": 1,
+        "SPLINE": 2,
+        "TEXT": 3
+      },
+      "modelspace_entities": 266,
+      "named_blocks": 130,
+      "layer_count": 28,
+      "sheets": {
+        "drawing": {
+          "png": "drawing.png",
+          "width": 4100,
+          "height": 2917,
+          "cad_box_mm": [
+            9242.042507755908,
+            -2488.797400030336,
+            10083.042507755908,
+            -1894.7974000303361
+          ],
+          "margin_fraction": 0.009
+        }
+      }
+    },
+    {
+      "id": "FRS-SWK-160429",
+      "units_code": 4,
+      "origin_dwg_xy_mm": [
+        738.671530620178,
+        196.9152151832418
+      ],
+      "model_to_dwg": "drawing x = model x + origin[0], drawing y = model z + origin[1]",
+      "dxf": "FRS-SWK-160429.dxf",
+      "dxf_writer": "Autodesk RealDWG 2024 (Creo 11), ACAD2018",
+      "entity_counts": {
+        "ARC": 14,
+        "CIRCLE": 6,
+        "DIMENSION": 42,
+        "ELLIPSE": 5,
+        "INSERT": 11,
+        "LEADER": 7,
+        "LINE": 95,
+        "MTEXT": 14,
+        "POLYLINE": 3,
+        "SPLINE": 3,
+        "TEXT": 7
+      },
+      "modelspace_entities": 207,
+      "named_blocks": 472,
+      "layer_count": 33,
+      "sheets": {
+        "drawing": {
+          "png": "drawing.png",
+          "width": 4100,
+          "height": 2917,
+          "cad_box_mm": [
+            255.77793287075963,
+            -38.51749151550479,
+            1180.8779328707597,
+            614.8825084844952
+          ],
+          "margin_fraction": 0.009
+        }
+      }
+    },
+    {
+      "id": "FRS-SWK-160450",
+      "units_code": 0,
+      "origin_dwg_xy_mm": [
+        12064.3120617305,
+        -1287.937056280603
+      ],
+      "model_to_dwg": "drawing x = model x + origin[0], drawing y = model z + origin[1]",
+      "dxf": "FRS-SWK-160450+双圆夹器小轴心.dxf",
+      "dxf_writer": "Autodesk RealDWG 2024 (Creo 11), ACAD2018",
+      "entity_counts": {
+        "ARC": 46,
+        "CIRCLE": 6,
+        "DIMENSION": 50,
+        "ELLIPSE": 3,
+        "INSERT": 9,
+        "LEADER": 2,
+        "LINE": 163,
+        "MTEXT": 18,
+        "SPLINE": 8
+      },
+      "modelspace_entities": 305,
+      "named_blocks": 174,
+      "layer_count": 35,
+      "sheets": {
+        "drawing": {
+          "png": "drawing.png",
+          "width": 4100,
+          "height": 2917,
+          "cad_box_mm": [
+            11569.43862949936,
+            -1556.265921123043,
+            12494.53862949936,
+            -902.8659211230429
+          ],
+          "margin_fraction": 0.009
+        }
+      }
+    },
+    {
+      "id": "FRS-SWK-180435",
+      "units_code": 0,
+      "origin_dwg_xy_mm": [
+        152300.3769282313,
+        -83675.98818795085
+      ],
+      "model_to_dwg": "drawing x = model x + origin[0], drawing y = model z + origin[1]",
+      "dxf": "FRS-SWK-180435+双圆夹器活飞.dxf",
+      "dxf_writer": "Autodesk RealDWG 2024 (Creo 11), ACAD2018",
+      "entity_counts": {
+        "ARC": 36,
+        "CIRCLE": 5,
+        "DIMENSION": 55,
+        "ELLIPSE": 3,
+        "INSERT": 14,
+        "LEADER": 2,
+        "LINE": 176,
+        "LWPOLYLINE": 1,
+        "MTEXT": 12,
+        "SPLINE": 4,
+        "TEXT": 3
+      },
+      "modelspace_entities": 311,
+      "named_blocks": 2931,
+      "layer_count": 197,
+      "sheets": {
+        "drawing": {
+          "png": "drawing.png",
+          "width": 4100,
+          "height": 2917,
+          "cad_box_mm": [
+            151784.5018118292,
+            -83951.12978279334,
+            152793.7018118292,
+            -83238.32978279334
+          ],
+          "margin_fraction": 0.009
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,90 @@
+{
+  "ES-CTC-24237": {
+    "dwg": [
+      "aa8e9394797f237fe2da8bf73c79674b03e20dc9c01ab1e798193c4cbe49f4cb"
+    ],
+    "dxf": [
+      "3e8475686dbbe5ec1420e59102dc7c00a03f34e26bd598b522d923132df37c1f"
+    ],
+    "dxf_geometry": [
+      "dxf-geometry-v1-ee860f1106dcf098f29b483ea03be2d83c5e124bbf9e19095bb3921e7bf21358"
+    ]
+  },
+  "FRS-MTB-241222": {
+    "dwg": [
+      "32f70ffba09f3e43d39fff6ca10627ac39d5aae5b25c457b48934fbedc0442c1"
+    ],
+    "dxf": [
+      "5de2185c815c708ae00108e1f7472f33362db1a00726ecf40ad3d077f93572b6"
+    ],
+    "dxf_geometry": [
+      "dxf-geometry-v1-3fe33b715c283faafd043bf3a2fe62911f81b911ebf69b499cef1a1c3c45b898"
+    ]
+  },
+  "FRS-MTB-241765": {
+    "dwg": [
+      "f9e285286711c74da25ecad66f3ba52fb418a44a233dcff86a2121a1c56d9586"
+    ],
+    "dxf": [
+      "0c989d373bd61c42cbe8cafcd4e55a1792ea6b1d684f86a0870ba9911e8cd872"
+    ],
+    "dxf_geometry": [
+      "dxf-geometry-v1-0d96e630e03c0f24bb472077ca268c4ce853fbc28c475315508003ad2341c380"
+    ]
+  },
+  "FRS-SWK-120204": {
+    "dwg": [
+      "6bfd9ed996505b38ce765a74e8b0b19b090065e17a2b51fb070d314bfe925a63"
+    ],
+    "dxf": [
+      "34480598c8fb1dc09e920d02d708e6d1c5213d2fe684c48bb532c93e41eefb08"
+    ],
+    "dxf_geometry": [
+      "dxf-geometry-v1-9de206bc3c270d141bc16593d3d520bce1d5964b32900e7cbb0d86981527602b"
+    ]
+  },
+  "FRS-SWK-120784": {
+    "dwg": [
+      "1da21b158fe3e3cf420bd798cbb6bdc3b4646e04cfa04da71bb1b4fb48a974b6"
+    ],
+    "dxf": [
+      "ac967370647f9c0ba2ca18e8e0417a9c86ca4b56b588fc8679204a0269e918c7"
+    ],
+    "dxf_geometry": [
+      "dxf-geometry-v1-341955d7e5f4e53aea4715f375735edc8d22f0c73b14169b8e870f1212569acc"
+    ]
+  },
+  "FRS-SWK-160429": {
+    "dwg": [
+      "824d2398d1dbf6bea82fd6f5bd71b7472380eea53c8faf0566b63453fbf091a0"
+    ],
+    "dxf": [
+      "f85329b0961d9578783eeec73527727180bafcd49340f837c1fc296144ef0152"
+    ],
+    "dxf_geometry": [
+      "dxf-geometry-v1-f699d67bd9f536fc4666ff49f89c9ad9ae3d5154a68fd6116b390616374d8634"
+    ]
+  },
+  "FRS-SWK-160450": {
+    "dwg": [
+      "404019a2e4530a1a0f8b8b68ea06843b1ad37872662b78462b4373e06e0814a0"
+    ],
+    "dxf": [
+      "cf70e4fcfe2306c331dffe5980c32b3dc121396196dd5d0b54fac0549688e4bc"
+    ],
+    "dxf_geometry": [
+      "dxf-geometry-v1-f6fe05c5247b7b69d01d468fb432e7840d6dd85f15b9ff0d6b91ab32b4863865"
+    ]
+  },
+  "FRS-SWK-180435": {
+    "dwg": [
+      "c492e75b7edff985d0166ba449b6e5c6d85c51892334f4c07d892be0daad478c"
+    ],
+    "dxf": [
+      "72dcd06eedb865275c36baf25047728e57ff1693bfe2e967fefc9132ea3a2af4"
+    ],
+    "dxf_geometry": [
+      "dxf-geometry-v1-34305df5c7794bcfae0341173a21e400f2a24875e28abfb25844023407bc313a"
+    ]
+  }
+}

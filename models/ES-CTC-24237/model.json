@@ -1,0 +1,113 @@
+{
+  "id": "ES-CTC-24237",
+  "name": "ES-CTC-24237 · 071-1534 后避震车架",
+  "source": "example/ES-CTC-24237+071-1534.dwg",
+  "builder": "model_es",
+  "parameters": {
+    "head_od": 34,
+    "head_id": 30,
+    "head_length": 130,
+    "seat_od": 28.6,
+    "seat_wall": 1.4,
+    "seat_slot": 5,
+    "slot_length": 30,
+    "bb_width": 68,
+    "dropout_gap": 130,
+    "plate_thickness": 4,
+    "st_od": 19,
+    "cs_height": 27,
+    "top_od": 38.1,
+    "down_od": 50.8,
+    "tube_wall": 1.2,
+    "shock_wire": 7
+  },
+  "parameter_meta": {
+    "head_od": {
+      "label": "头管外径",
+      "unit": "mm",
+      "evidence": "40B9A21，Ø34×Ø30×130"
+    },
+    "head_id": {
+      "label": "头管内径",
+      "unit": "mm",
+      "evidence": "40B9A21"
+    },
+    "head_length": {
+      "label": "头管长度",
+      "unit": "mm",
+      "evidence": "40B9A21；默认从头管上端沿71°轴线量取"
+    },
+    "seat_od": {
+      "label": "座管外径",
+      "unit": "mm",
+      "evidence": "40B9A0B/0C"
+    },
+    "seat_wall": {
+      "label": "座管壁厚",
+      "unit": "mm",
+      "evidence": "40B9A0B/0C"
+    },
+    "seat_slot": {
+      "label": "座管后槽宽",
+      "unit": "mm",
+      "evidence": "40B9A46/43"
+    },
+    "slot_length": {
+      "label": "座管后槽长",
+      "unit": "mm",
+      "evidence": "40B9A46/40"
+    },
+    "bb_width": {
+      "label": "五通壳宽",
+      "unit": "mm",
+      "evidence": "40B99AF"
+    },
+    "dropout_gap": {
+      "label": "后开档",
+      "unit": "mm",
+      "evidence": "40B99CD/40B9A00，130 +2/0"
+    },
+    "plate_thickness": {
+      "label": "后叉片厚度",
+      "unit": "mm",
+      "evidence": "40B99CE/40B99E5"
+    },
+    "st_od": {
+      "label": "后上叉圆段管径",
+      "unit": "mm",
+      "evidence": "40B99D5"
+    },
+    "cs_height": {
+      "label": "后下叉椭圆段高度",
+      "unit": "mm",
+      "evidence": "40B99D3，27×17"
+    },
+    "top_od": {
+      "label": "上管圆段直径",
+      "unit": "mm",
+      "evidence": "40B9A66"
+    },
+    "down_od": {
+      "label": "下管圆段直径",
+      "unit": "mm",
+      "evidence": "40BA1B9"
+    },
+    "tube_wall": {
+      "label": "主梁与后叉标称壁厚",
+      "unit": "mm",
+      "evidence": "40B99D3/5、40B9A66、40BA1B9"
+    },
+    "shock_wire": {
+      "label": "避震弹簧线径",
+      "unit": "mm",
+      "evidence": "40B9999 图块剖面圆 R3.5"
+    }
+  },
+  "notes": [
+    "图签为 24″×406 mm、STEEL。以五通为原点，DWG 侧视坐标减 (109404.845, -38891.735) 得模型 X、Z，Y 为车宽。后轴相对五通 (-419.732,15.000) mm。",
+    "上管 R200、下管 R500 取原图中心圆弧。主梁采用变截面，后叉横向中心取展开图。开口后叉片、三角孔、两 M6 安装底孔、五通枢轴侧板与前避震固定耳按原图线弧建实体。轴槽内的小圆是轴参考线，保留开口。",
+    "座管后开槽按 5×30；Ø25.6 铰孔按座管有效长度建模。原注铰深150超过独立上座管长度。弹簧总成按静态外形还原，安装眼距150 mm，内部阀件和螺纹牙形未定义。",
+    "原图缺少部分横向成形截面。异形管截面间过渡、后片横向折弯、避震耳板厚度及衬套、座管补强盒的深度、焊缝和线扣截面需实物或零件图确认。",
+    "上座管按成品内孔 Ø25.6 优先，名义 Ø28.6×1.4 计算为 Ø25.8；下座管仍按 1.4 mm 壁厚。增加了原图可定位的成对刹车柱（82±1 开距）、座夹与线座，线座焊脚和避震耳板折边的横向形状为近似。"
+  ]
+}

@@ -14,17 +14,9 @@ node_modules/
 *.key
 *.pem
 *.log
-*.dwg
 *.dxf
 !examples/classroom-frame.dxf
 *.step
 *.stp
 *.FCStd
 *.FCStd?
-models/
-example/
-catalog_live_geometry.py
-freecad_parametric.py
-model_*.py
-drawing_index.json
-drawing_fingerprints.json
